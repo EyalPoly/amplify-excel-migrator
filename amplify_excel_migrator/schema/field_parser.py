@@ -291,8 +291,10 @@ class FieldParser:
                 return None
         elif field.get("is_enum", False):
             return str(input_value).strip().replace(" ", "_").upper()
-        elif field["type"] in ["AWSDate", "AWSDateTime"]:
+        elif field["type"] == "AWSDate":
             return self.parse_date(input_value)
+        elif field["type"] == "AWSDateTime":
+            return self.parse_datetime(input_value)
         else:
             return str(input_value).strip()
 
@@ -411,6 +413,32 @@ class FieldParser:
             )
 
         return input_value
+
+    @staticmethod
+    def parse_datetime(input_value: Any) -> str | None:
+        """UTC ISO 8601, as AWSDateTime requires; values without a zone are taken as UTC."""
+        parsed = None
+        if isinstance(input_value, (pd.Timestamp, datetime)):
+            parsed = pd.Timestamp(input_value)
+        else:
+            input_str = str(input_value).strip()
+            day_first = [f"%d{sep}%m{sep}%Y{time}" for sep in "/-" for time in ("", " %H:%M", " %H:%M:%S")]
+            for date_format in day_first + [None]:
+                try:
+                    parsed = pd.to_datetime(input_str, format=date_format)
+                    break
+                except (ValueError, OverflowError):
+                    continue
+
+        if parsed is None or pd.isna(parsed):
+            logger.error(f"Failed to parse datetime '{input_value}'")
+            return None
+
+        if parsed.tzinfo is None:
+            parsed = parsed.tz_localize("UTC")
+        else:
+            parsed = parsed.tz_convert("UTC")
+        return f"{parsed:%Y-%m-%dT%H:%M:%S}.{parsed.microsecond // 1000:03d}Z"
 
     @staticmethod
     def parse_date(input: Any) -> str | None:

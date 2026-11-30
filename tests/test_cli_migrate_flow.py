@@ -101,6 +101,7 @@ def test_reconstructs_parse_and_upload_breakdown_for_sheet_result(mock_input):
         total_rows=4,
         parsing_failures=1,
         upload_failures=1,
+        skipped_count=0,
     )
 
 

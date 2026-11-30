@@ -2,13 +2,19 @@
 
 import pytest
 import pandas as pd
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from amplify_excel_migrator.client import AmplifyClient
+from amplify_excel_migrator.graphql import QueryExecutor
 from amplify_excel_migrator.schema import FieldParser
 
 
 class TestBuildForeignKeyLookups:
     """Test build_foreign_key_lookups method for performance optimization"""
+
+    @pytest.fixture(autouse=True)
+    def models_without_soft_delete(self):
+        with patch.object(QueryExecutor, "_is_soft_deletable", return_value=False):
+            yield
 
     def test_builds_lookup_cache_for_related_models(self):
         """Test that FK lookup cache is built correctly"""
@@ -44,7 +50,7 @@ class TestBuildForeignKeyLookups:
 
         # Verify API was called once
         client._executor.get_primary_field_name.assert_called_once_with("Reporter", parsed_model_structure)
-        client._executor.get_records.assert_called_once_with("Reporter", "name", False)
+        client._executor.get_records.assert_called_once_with("Reporter", "name", False, fields=None)
 
     def test_skips_non_id_fields(self):
         """Test that non-ID fields are skipped"""

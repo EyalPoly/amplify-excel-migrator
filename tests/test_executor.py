@@ -3,6 +3,7 @@
 import pytest
 from unittest.mock import MagicMock, AsyncMock, patch
 from amplify_excel_migrator.graphql import QueryExecutor, GraphQLClient
+from amplify_excel_migrator.graphql.client import GraphQLError
 
 
 @pytest.fixture
@@ -218,9 +219,8 @@ class TestListRecordsBySecondaryIndex:
         executor._get_list_query_name = MagicMock(return_value="listStories")
         executor.client.request = MagicMock(return_value=None)
 
-        result = executor.list_records_by_secondary_index("Story", "title")
-
-        assert result is None
+        with pytest.raises(GraphQLError, match="Story"):
+            executor.list_records_by_secondary_index("Story", "title")
 
 
 class TestListRecordsByField:

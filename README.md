@@ -107,7 +107,9 @@ amplify-migrator export-data --model Reporter --output reporter_backup.xlsx
 amplify-migrator export-data --all --output full_backup.xlsx
 ```
 
-Records are sorted by primary field and exported with scalar, enum, and ID fields. When exporting multiple models, each model gets its own sheet in the Excel file. This is useful for backing up data, auditing records, or preparing corrections for re-migration.
+Records are sorted by primary field and exported with scalar, enum, and ID fields. When exporting multiple models, each model gets its own sheet in the Excel file. This is useful for backing up data and auditing records. An export is not re-importable as it is: foreign-key columns hold record IDs rather than the names `migrate` looks up, and custom types are in a single cell. Soft-deleted records are included, with `deletedAt` set.
+
+If any model can't be read in full, the command says which and exits with status 1.
 
 ### 5. Run Migration
 
@@ -240,7 +242,7 @@ Admin Password: ********
 
 ## Requirements
 
-- Python 3.8+
+- Python 3.11+
 - AWS Amplify GraphQL API
 - AWS Cognito User Pool
 - A Cognito user in the `SUPER_ADMINS` group (configurable via `admin_group_name`)
@@ -328,7 +330,14 @@ Both options are off by default and designed for re-migration runs against the e
 ### Duplicate detection
 
 By default, every record is checked against existing Amplify data before it's created, and skipped
-if it's already there. Disable this entirely by answering `no` to "Enable duplicate detection
+if it's already there. Skipped records are counted in the summary. For models with a review step or
+soft delete, a row is reported as a **failure** instead when the existing record is not approved
+(`reviewStatus` is `NEW`) or has been deleted; the existing record is left unchanged.
+
+`SpeciesCommonName` counts as a duplicate only when the group and name match too, and `Individual`
+only when both names match, unless you configure other composite keys for them.
+
+Disable this entirely by answering `no` to "Enable duplicate detection
 before creating records" in `amplify-migrator config`, or set `"enable_duplicate_check": false` in
 `~/.amplify-migrator/config.json`. Any configured composite keys are left untouched while disabled,
 so they're ready to use again once you re-enable it.
@@ -336,9 +345,9 @@ so they're ready to use again once you re-enable it.
 #### Composite duplicate detection
 
 With duplicate detection on, a record is considered an existing duplicate if another record shares
-the model's primary/secondary-index field. When the same field value can legitimately repeat across
-groups (e.g. `sequentialId` reused per country), add discriminator fields so a record only counts as
-a duplicate when **all** of them also match.
+the model's primary/secondary-index field. When the same field value can legitimately repeat, add
+discriminator fields so a record only counts as a duplicate when **all** of them also match. (MECO
+itself numbers `Observation.sequentialId` from one counter shared by all countries and teams.)
 
 Configure it interactively with `amplify-migrator config` (answer `yes` to "Configure composite
 duplicate-detection keys", then enter the model name and comma-separated fields), or edit
@@ -372,6 +381,9 @@ different group, set `admin_group_name` in `~/.amplify-migrator/config.json`:
 Team-scoped models are detected from the schema and handled automatically during `migrate`; the
 row's team comes from its `group` column (the `Group` record's `slug`, or its upper-cased name if
 the slug is unset):
+
+An account outside `SUPER_ADMINS` can only create `submit<Model>` records for its own team, because
+the backend ignores `teamSlug` for it. Rows for another team are rejected before anything is sent.
 
 - **Models written through a `submit<Model>` mutation with a `teamSlug` argument** (e.g.
   `Observation`) are created through that mutation instead of the generated `create<Model>`, which

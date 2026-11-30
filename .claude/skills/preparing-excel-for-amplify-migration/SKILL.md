@@ -29,8 +29,14 @@ The reference lists every model, field name, type, required (`!`) flag, enum val
 **Foreign keys — this is the most common mistake:**
 - Column name is the relationship name **without** the `Id` suffix: `reporter`, not `reporterId` (both are accepted, but no-`Id` is preferred and is what `export-schema` emits).
 - The cell value is the related record's **primary/identifying field value** (e.g. `reporter_1`), **NOT** the Amplify UUID. The tool resolves it via a lookup cache.
-- The referenced record **must already exist in the backend** (the tool pre-fetches FK lookups from Amplify, not from sibling sheets). Migrate/seed parent models first, or place parent sheets before child sheets in the workbook.
-- Missing/unknown FK value → row fails, unless `default_fk_values` is configured (see below).
+- The referenced record **must already exist in the backend** (the tool pre-fetches FK lookups from Amplify, not from sibling sheets). Migrate parent models in a separate run first: all sheets are resolved before any is uploaded, so sheet order does not help.
+- An unknown FK value always fails the row. A blank required FK fails too, unless `default_fk_values` is configured (see below).
+- Soft-deleted records are not matched.
+
+**MECO team permissions:**
+- `Observation` and `SpeciesCommonName` sheets need a `Group` column; it decides the owning team.
+- Observations are submitted and then approved, which needs a `SUPER_ADMINS` account. Review and deletion columns (`checkDate`, `reviewStatus`, `deletedAt`, …) are not migrated.
+- A row whose existing record is unapproved or deleted is reported as a failure, not skipped.
 
 **Remove auto-generated columns:** `id`, `createdAt`, `updatedAt`, `owner`. Including them causes errors or noise.
 
@@ -39,7 +45,8 @@ The reference lists every model, field name, type, required (`!`) flag, enum val
 - Dates accept ISO `2023-06-15`, `15/06/2023` (DD/MM/YYYY), or `15-06-2023` (DD-MM-YYYY).
 - Lists accept JSON `["a","b"]`, semicolon, comma, or space separated. **Pipe `|` does NOT work.** Empty elements are dropped.
 - Enums auto-uppercase with underscores (`in progress` → `IN_PROGRESS`). Value must exist in the schema's enum.
-- Custom types: one column per sub-field via dot notation (`address.city`); for a *list* of custom types use ` - ` dash-separated values per column.
+- Custom types: one column per sub-field via dot notation (`individualGroups.stage`); for a *list* of custom types use ` - ` dash-separated values per column. Once dotted columns exist, bare names are ignored for that type.
+- `AWSDateTime` keeps the time; values without a zone are taken as UTC.
 
 **Number gotcha:** a dash in a numeric cell is parsed as arithmetic — `2-2` becomes `4`. Avoid hyphens/ranges in Int/Float fields.
 
@@ -51,7 +58,7 @@ Fields marked `!` in the schema must have a value in every row, else the row fai
 
 Leave *optional* missing fields as **empty cells** — never `"N/A"`, `"-"`, or `"null"` (those fail type validation).
 
-**Duplicate detection:** the tool skips a row whose primary/index field already exists. If that value legitimately repeats across groups (e.g. `sequentialId` per country), set `composite_unique_fields` (e.g. `{"Observation": ["country"]}`) so it only counts as a duplicate when the discriminator also matches.
+**Duplicate detection:** the tool skips a row whose primary/index field already exists. If that value legitimately repeats, set `composite_unique_fields` so it only counts as a duplicate when the discriminator also matches. MECO numbers `sequentialId` from one counter for all countries, so don't assume it repeats per country.
 
 ## Pre-flight checklist
 
@@ -60,7 +67,7 @@ Leave *optional* missing fields as **empty cells** — never `"N/A"`, `"-"`, or 
 - [ ] `id`, `createdAt`, `updatedAt`, `owner` columns removed
 - [ ] Every header converts to a real schema field (watch `Species Name`→`speciesName`)
 - [ ] FK columns named without `Id`; values are the parent's identifying value, not UUIDs
-- [ ] FK parent records exist in backend (or parent sheets ordered first)
+- [ ] FK parent records already exist in backend
 - [ ] Required (`!`) fields non-blank, or `fill_unknown`/`default_fk_values` configured
 - [ ] Dates, booleans, lists, enums in an accepted format; no `|` in lists, no dashes in numbers
 - [ ] Migrate a small subset first to confirm mapping before the full file

@@ -63,7 +63,9 @@ class AmplifyClient:
         parsed_structure = field_parser.parse_model_structure(raw_structure)
         primary_field, is_secondary_index, _ = self.get_primary_field_name(model_name, parsed_structure)
 
-        fields = ["id"]
+        # Models with a composite identifier have no `id` to select.
+        declared = [f.get("name") for f in (raw_structure or {}).get("fields") or []]
+        fields = [] if declared and "id" not in declared else ["id"]
         for field in parsed_structure["fields"]:
             if field["name"] in field_parser.metadata_fields:
                 continue
@@ -79,6 +81,14 @@ class AmplifyClient:
         records = self._executor.get_records(model_name, primary_field, is_secondary_index, fields=fields)
 
         return records or [], primary_field
+
+    def call_mutation(
+        self,
+        mutation_name: str,
+        variables: Dict[str, Any],
+        return_fields: Optional[List[str]] = None,
+    ) -> Optional[Dict]:
+        return self._executor.call_mutation(mutation_name, variables, return_fields)
 
     def create_record(
         self,

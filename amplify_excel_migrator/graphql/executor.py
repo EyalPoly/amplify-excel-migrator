@@ -6,13 +6,30 @@ from typing import Dict, Any, Optional, List
 
 import aiohttp
 
-from .client import GraphQLClient
+from .client import GraphQLClient, GraphQLError
 from .query_builder import QueryBuilder
 from .mutation_builder import MutationBuilder
 from .team_scope import TeamResolver, TeamScope, detect_team_scope
+from amplify_excel_migrator.core.permissions import (
+    SUPER_ADMINS,
+    team_slugs,
+    token_groups,
+)
 from amplify_excel_migrator.schema import SchemaIntrospector
 
 logger = logging.getLogger(__name__)
+
+STATUS_FIELDS = ["reviewStatus", "deletedAt"]
+
+# Keys that identify a record beyond the model's primary field, unless configured otherwise.
+DEFAULT_COMPOSITE_KEYS = {
+    "SpeciesCommonName": ["groupId", "name"],  # names are per team
+    "Individual": ["firstName"],
+}
+
+
+class ExistingRecordError(Exception):
+    """An existing record blocks the row, and it is not one the app shows as approved."""
 
 
 class QueryExecutor:
@@ -66,17 +83,10 @@ class QueryExecutor:
 
             while True:
                 variables = QueryBuilder.build_variables_for_list(next_token=next_token)
-                result = self.client.request(query, variables)
-
-                if result and "data" in result:
-                    data = result["data"].get(query_name, {})
-                    items = data.get("items", [])
-                    all_items.extend(items)
-                    next_token = data.get("nextToken")
-
-                    if not next_token:
-                        break
-                else:
+                data = self._read_page(model_name, query, str(query_name), variables)
+                all_items.extend(data.get("items", []))
+                next_token = data.get("nextToken")
+                if not next_token:
                     break
         else:
             query = QueryBuilder.build_secondary_index_query(
@@ -90,20 +100,21 @@ class QueryExecutor:
                     "limit": 1000,
                     "nextToken": next_token,
                 }
-                result = self.client.request(query, variables)
-
-                if result and "data" in result:
-                    data = result["data"].get(query_name, {})
-                    items = data.get("items", [])
-                    all_items.extend(items)
-                    next_token = data.get("nextToken")
-
-                    if not next_token:
-                        break
-                else:
+                data = self._read_page(model_name, query, query_name, variables)
+                all_items.extend(data.get("items", []))
+                next_token = data.get("nextToken")
+                if not next_token:
                     break
 
         return all_items if all_items else None
+
+    def _read_page(self, model_name: str, query: str, query_name: str, variables: Dict[str, Any]) -> Dict[str, Any]:
+        result = self.client.request(query, variables)
+        # A partial list would pass for the whole one in exports and lookups.
+        if not (result and "data" in result):
+            raise GraphQLError(f"Failed to read {model_name} records (see the error logged above)")
+        page: Dict[str, Any] = result["data"].get(query_name) or {}
+        return page
 
     def list_records_by_field(
         self,
@@ -124,17 +135,10 @@ class QueryExecutor:
 
             while True:
                 variables = QueryBuilder.build_variables_for_list(next_token=next_token)
-                result = self.client.request(query, variables)
-
-                if result and "data" in result:
-                    data = result["data"].get(query_name, {})
-                    items = data.get("items", [])
-                    all_items.extend(items)
-                    next_token = data.get("nextToken")
-
-                    if not next_token:
-                        break
-                else:
+                data = self._read_page(model_name, query, str(query_name), variables)
+                all_items.extend(data.get("items", []))
+                next_token = data.get("nextToken")
+                if not next_token:
                     break
         else:
             query = QueryBuilder.build_list_query_with_filter(model_name, fields=fields, query_name=query_name)
@@ -146,17 +150,10 @@ class QueryExecutor:
                     "limit": 1000,
                     "nextToken": next_token,
                 }
-                result = self.client.request(query, variables)
-
-                if result and "data" in result:
-                    data = result["data"].get(query_name, {})
-                    items = data.get("items", [])
-                    all_items.extend(items)
-                    next_token = data.get("nextToken")
-
-                    if not next_token:
-                        break
-                else:
+                data = self._read_page(model_name, query, str(query_name), variables)
+                all_items.extend(data.get("items", []))
+                next_token = data.get("nextToken")
+                if not next_token:
                     break
 
         return all_items if all_items else None
@@ -257,7 +254,9 @@ class QueryExecutor:
         team_scope: TeamScope,
     ) -> Optional[Dict]:
         submit_mutation = str(team_scope.submit_mutation)
-        variables = team_scope.submit_variables(data, self.team_resolver.require_slug(data))
+        team_slug = self.team_resolver.require_slug(data)
+        self._require_team_access(team_slug)
+        variables = team_scope.submit_variables(data, team_slug)
         mutation = MutationBuilder.build_custom_mutation(
             submit_mutation,
             {name: team_scope.submit_args[name] for name in variables},
@@ -279,6 +278,14 @@ class QueryExecutor:
 
         return created
 
+    def _require_team_access(self, team_slug: str) -> None:
+        auth_provider = getattr(self.client, "auth_provider", None)
+        groups = token_groups(auth_provider.get_id_token()) if auth_provider else None
+        if groups is None or SUPER_ADMINS in groups or team_slugs(groups) == {team_slug}:
+            return
+        # The backend ignores teamSlug for these callers and saves under their own team.
+        raise ValueError(f"Creating records for team {team_slug} requires {SUPER_ADMINS}")
+
     async def _review_record_async(
         self,
         session: aiohttp.ClientSession,
@@ -294,7 +301,7 @@ class QueryExecutor:
         try:
             result = await self.client.request_async(session, mutation, {"id": record_id}, context)
         except Exception as e:
-            raise RuntimeError(f"{failure}: {e}") from e
+            raise RuntimeError(f"{failure}: {str(e) or type(e).__name__}") from e
 
         if not (result and (result.get("data") or {}).get(review_mutation)):
             raise RuntimeError(f"{failure}: no data returned")
@@ -339,48 +346,63 @@ class QueryExecutor:
         record: Dict,
         field_type: str = "String",
         composite_fields: Optional[List[str]] = None,
+        status_fields: Optional[List[str]] = None,
     ) -> Optional[Dict]:
         context = f"{model_name}: {primary_field}={value}"
         composite_fields = composite_fields or []
         resolved_keys = self._resolve_composite_keys(composite_fields, record)
-        fetch_fields = ["id"] + resolved_keys
+        fetch_fields = ["id"] + resolved_keys + (status_fields or [])
 
         if is_secondary_index:
             query = QueryBuilder.build_secondary_index_query(
-                model_name,
-                primary_field,
-                fields=fetch_fields,
-                field_type=field_type,
-                with_pagination=False,
+                model_name, primary_field, fields=fetch_fields, field_type=field_type
             )
-            check_variables: Dict[str, Any] = {primary_field: value}
+            variables: Dict[str, Any] = {primary_field: value}
             query_name: str = f"list{model_name}By{primary_field[0].upper() + primary_field[1:]}"
-
-            result = await self.client.request_async(session, query, check_variables, context)
-            if result and "data" in result:
-                items = result["data"].get(query_name, {}).get("items", [])
-                for item in items:
-                    if self._item_matches_record(item, resolved_keys, record):
-                        logger.warning(f'Record with {primary_field}="{value}" already exists in {model_name}')
-                        return None
         else:
             query_name = self._get_list_query_name(model_name) or f"list{model_name}s"
-            query = QueryBuilder.build_list_query_with_filter(
-                model_name, fields=fetch_fields, with_pagination=False, query_name=query_name
-            )
+            query = QueryBuilder.build_list_query_with_filter(model_name, fields=fetch_fields, query_name=query_name)
             conditions = [QueryBuilder.build_filter_equals(primary_field, value)]
             conditions += [QueryBuilder.build_filter_equals(key, record.get(key)) for key in resolved_keys]
             filter_input: Dict[str, Any] = conditions[0] if len(conditions) == 1 else {"and": conditions}
-            check_variables = {"filter": filter_input}
+            variables = {"filter": filter_input, "limit": 1000}
 
-            result = await self.client.request_async(session, query, check_variables, context)
-            if result and "data" in result:
-                items = result["data"].get(query_name, {}).get("items", [])
-                if len(items) > 0:
-                    logger.error(f'Record with {primary_field}="{value}" already exists in {model_name}')
-                    return None
+        matches: List[Dict] = []
+        next_token: Optional[str] = None
+        while True:
+            page_variables = {**variables, "nextToken": next_token} if next_token else variables
+            result = await self.client.request_async(session, query, page_variables, context)
+            if not (result and "data" in result):
+                break
+            page = result["data"].get(query_name) or {}
+            matches.extend(
+                item
+                for item in page.get("items", [])
+                if not is_secondary_index or self._item_matches_record(item, resolved_keys, record)
+            )
+            next_token = page.get("nextToken")
+            if not next_token:
+                break
 
-        return record
+        if not matches:
+            return record
+
+        self._raise_if_not_usable(matches, primary_field, value)
+        logger.warning(f'Record with {primary_field}="{value}" already exists in {model_name}')
+        return None
+
+    @staticmethod
+    def _raise_if_not_usable(matches: List[Dict], primary_field: str, value: Any) -> None:
+        live = [item for item in matches if not item.get("deletedAt")]
+        if not live:
+            raise ExistingRecordError(
+                f'Not imported: only a deleted record has {primary_field}="{value}". '
+                "Restore it in the app, or remove this row"
+            )
+        if all(item.get("reviewStatus") == "NEW" for item in live):
+            raise ExistingRecordError(
+                f'A record with {primary_field}="{value}" exists but is not approved; it was not changed'
+            )
 
     async def upload_batch_async(
         self,
@@ -397,6 +419,7 @@ class QueryExecutor:
             filtered_batch: List[Dict]
 
             if self.enable_duplicate_check:
+                status_fields = team_scope.status_fields if team_scope else []
                 duplicate_checks = [
                     self.check_record_exists_async(
                         session,
@@ -407,6 +430,7 @@ class QueryExecutor:
                         record,
                         field_type,
                         composite_fields,
+                        status_fields,
                     )
                     for record in batch
                 ]
@@ -415,12 +439,17 @@ class QueryExecutor:
                 filtered_batch = []
                 for i, result in enumerate(check_results):
                     if isinstance(result, BaseException):
-                        error_msg = str(result)
+                        error_msg = (
+                            str(result)
+                            if isinstance(result, ExistingRecordError)
+                            else f"Duplicate check error: {result}"
+                        )
                         failed_records.append(
                             {
                                 "primary_field": primary_field,
                                 "primary_field_value": batch[i].get(primary_field, "Unknown"),
-                                "error": f"Duplicate check error: {error_msg}",
+                                "error": error_msg,
+                                "record": batch[i],
                             }
                         )
                         logger.error(f"Error checking duplicate: {result}")
@@ -446,6 +475,7 @@ class QueryExecutor:
                             "primary_field": primary_field,
                             "primary_field_value": filtered_batch[i].get(primary_field, "Unknown"),
                             "error": error_msg,
+                            "record": filtered_batch[i],
                         }
                     )
                 elif not create_result:
@@ -454,6 +484,7 @@ class QueryExecutor:
                             "primary_field": primary_field,
                             "primary_field_value": filtered_batch[i].get(primary_field, "Unknown"),
                             "error": "Creation failed - no response",
+                            "record": filtered_batch[i],
                         }
                     )
 
@@ -478,9 +509,22 @@ class QueryExecutor:
         primary_field, is_secondary_index, field_type = self.get_primary_field_name(model_name, parsed_model_structure)
         if not primary_field:
             logger.error(f"Aborting upload for model {model_name}")
-            return 0, len(records), []
+            error = f"Not uploaded: {model_name} has no field to identify records by"
+            return (
+                0,
+                len(records),
+                [
+                    {
+                        "primary_field": "",
+                        "primary_field_value": f"Row {number}",
+                        "error": error,
+                        "record": record,
+                    }
+                    for number, record in enumerate(records, start=1)
+                ],
+            )
 
-        composite_fields = self.composite_unique_fields.get(model_name, [])
+        composite_fields = self.composite_unique_fields.get(model_name) or DEFAULT_COMPOSITE_KEYS.get(model_name, [])
         team_scope = self._team_scope_for(model_name, parsed_model_structure, records)
 
         for i in range(0, len(records), self.batch_size):
@@ -510,6 +554,7 @@ class QueryExecutor:
         if not team_scope:
             return None
 
+        team_scope.status_fields = [name for name in STATUS_FIELDS if name in field_names]
         if team_scope.submit_mutation:
             logger.info(f"{model_name} is team-scoped: creating via {team_scope.submit_mutation}")
             dropped = team_scope.dropped_fields(records)
@@ -524,6 +569,29 @@ class QueryExecutor:
             logger.info(f"{model_name} is team-scoped: stamping editorGroups from each record's group")
 
         return team_scope
+
+    def call_mutation(
+        self,
+        mutation_name: str,
+        variables: Dict[str, Any],
+        return_fields: Optional[List[str]] = None,
+    ) -> Optional[Dict]:
+        """Run a custom mutation; None if the backend lacks it or rejects the call."""
+        args = self.schema.get_mutation_args(mutation_name)
+        if not args or set(variables) - set(args):
+            logger.error(f"Mutation {mutation_name} does not accept {', '.join(variables)}")
+            return None
+
+        mutation = MutationBuilder.build_custom_mutation(
+            mutation_name,
+            {name: args[name] for name in variables},
+            return_fields=return_fields or ["id"],
+        )
+        result = self.client.request(mutation, variables)
+        if result and "data" in result:
+            data: Optional[Dict] = result["data"].get(mutation_name)
+            return data
+        return None
 
     def create_record(
         self,
@@ -586,6 +654,10 @@ class QueryExecutor:
 
         return None
 
+    def _is_soft_deletable(self, model_name: str) -> bool:
+        structure = self.get_model_structure(model_name) or {}
+        return any(field.get("name") == "deletedAt" for field in structure.get("fields") or [])
+
     def build_foreign_key_lookups(self, df, parsed_model_structure: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         """
         Build a cache of foreign key lookups for all ID fields in the DataFrame.
@@ -626,7 +698,9 @@ class QueryExecutor:
                 primary_field, is_secondary_index, _ = self.get_primary_field_name(
                     related_model, parsed_model_structure
                 )
-                records = self.get_records(related_model, primary_field, is_secondary_index)
+                fields = ["id", primary_field, "deletedAt"] if self._is_soft_deletable(related_model) else None
+                records = self.get_records(related_model, primary_field, is_secondary_index, fields=fields)
+                records = [r for r in records or [] if not r.get("deletedAt")]
 
                 if records:
                     lookup = {

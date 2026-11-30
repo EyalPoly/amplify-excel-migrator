@@ -76,6 +76,12 @@ class SchemaIntrospector:
 
     def get_primary_field_name(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> tuple[str, bool, str]:
         secondary_index = self._get_secondary_index(model_name)
+        partition_key = self._partition_key_of_composite(secondary_index, parsed_model_structure)
+        if partition_key:
+            # The index query takes a sort key too, so match on a filter instead.
+            for field in parsed_model_structure["fields"]:
+                if field["name"] == partition_key:
+                    return partition_key, False, field["type"]
         if secondary_index:
             field_type = "String"
             for field in parsed_model_structure["fields"]:
@@ -90,6 +96,19 @@ class SchemaIntrospector:
 
         logger.error("No suitable primary field found (required scalar field other than id)")
         return "", False, "String"
+
+    @staticmethod
+    def _partition_key_of_composite(index_name: str, parsed_model_structure: Dict[str, Any]) -> Optional[str]:
+        """For an index named like `lastNameAndFirstName`, the `lastName` part."""
+        field_names = {f["name"] for f in parsed_model_structure.get("fields", [])}
+        if index_name in field_names:
+            return None
+        parts = index_name.split("And")
+        for count in range(1, len(parts)):
+            candidate = "And".join(parts[:count])
+            if candidate in field_names:
+                return candidate
+        return None
 
     def _get_secondary_index(self, model_name: str) -> str:
         query_structure = self.get_model_structure("Query")

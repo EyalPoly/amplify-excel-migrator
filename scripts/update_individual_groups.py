@@ -20,7 +20,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from amplify_excel_migrator.client import AmplifyClient
-from amplify_excel_migrator.core import ConfigManager
+from amplify_excel_migrator.core import SUPER_ADMINS, ConfigManager
 from amplify_excel_migrator.data.transformer import DataTransformer
 from amplify_excel_migrator.schema import FieldParser
 from amplify_auth import CognitoAuthProvider
@@ -84,6 +84,7 @@ def main():
         user_pool_id=config["user_pool_id"],
         client_id=config["client_id"],
         region=config["region"],
+        admin_group_name=config.get("admin_group_name") or SUPER_ADMINS,
     )
     if not auth_provider.authenticate(config["username"], password):
         print("Authentication failed.")
@@ -103,7 +104,9 @@ def main():
 
     print("\nFetching existing Observation records (sequentialId → id)...")
     records, _ = amplify_client.get_model_records("Observation", field_parser)
-    id_map = {str(r["sequentialId"]): r["id"] for r in records if "sequentialId" in r and "id" in r}
+    id_map = {
+        str(r["sequentialId"]): r["id"] for r in records if "sequentialId" in r and "id" in r and not r.get("deletedAt")
+    }
     print(f"  {len(id_map)} records found.")
 
     print("\nReading test_files/data-observations.xlsx...")
@@ -171,7 +174,9 @@ def main():
     lock = threading.Lock()
 
     def update_one(seq_id, record_id, groups):
-        amplify_client.update_record("Observation", record_id, {"individualGroups": groups})
+        updates = {"id": record_id, "individualGroups": groups}
+        if not amplify_client.call_mutation("updateObservationContent", updates):
+            raise RuntimeError("MECO rejected the update (see the log above)")
         return seq_id
 
     with ThreadPoolExecutor(max_workers=WORKERS) as executor:
@@ -202,6 +207,8 @@ def main():
     print(f"  Parse errors:         {parse_failed}")
     print(f"  Update failures:      {update_failed}")
     print(f"{'='*54}")
+    if success:
+        print("\n  Approved observations that changed now await re-approval in the app.")
     if update_failed:
         print(f"\n  Re-run the script to retry the {update_failed} failed updates.")
 

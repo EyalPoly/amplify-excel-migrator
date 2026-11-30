@@ -243,6 +243,9 @@ addresses: [
 - Use dash notation (`value1 - value2`) to specify multiple instances
 - All fields for the same instance index are grouped together
 - Required fields within custom types must have values for each instance
+- `<field>` is the model field that holds the custom type, e.g. `individualGroups.stage`
+- Bare names (`stage`, `count`) are also read when the sheet has no `<field>.` columns. A bare name that is also a field of the model (such as `count`) then supplies both
+- Once any `<field>.` column exists, only those columns are read; an unknown sub-field, or a value in a column named just `<field>`, is an error
 
 ---
 
@@ -311,6 +314,8 @@ These all parse to the same date:
   15-06-2023 (DD-MM-YYYY)
 ```
 
+`AWSDateTime` values keep their time and are sent as UTC. A value without a time zone is taken as UTC, and a date alone means midnight. Day-first forms also accept a time, e.g. `15/06/2023 14:30`.
+
 ---
 
 ## Required vs Optional Fields
@@ -352,7 +357,7 @@ Both options are off by default. See also the [README section on missing data](.
 
 ### Composite duplicate detection
 
-By default a record is treated as an existing duplicate when another record shares the model's primary/secondary-index field. If that field value can legitimately repeat across groups (e.g. `sequentialId` reused per country), set **`composite_unique_fields`** so a record only counts as a duplicate when the listed discriminator fields also match:
+By default a record is treated as an existing duplicate when another record shares the model's primary/secondary-index field. If that field value can legitimately repeat, set **`composite_unique_fields`** so a record only counts as a duplicate when the listed discriminator fields also match:
 
 ```json
 {
@@ -406,41 +411,23 @@ const schema = a.schema({
 
 ### Example 2: Observation Model (Complex)
 
-**Amplify Gen 2 Schema (excerpt):**
-```typescript
-const schema = a.schema({
-  Observation: a.model({
-    localId: a.integer().required(),
-    country: a.string().required(),
-    date: a.date().required(),
-    species: a.string().required(),
-    count: a.integer(),
-    reporter: a.belongsTo('Reporter'),  // Creates reporterId FK
-    photographer: a.belongsTo('Photographer'),  // Creates photographerId FK
-    stage: a.string(),
-    sex: a.string(),
-    condition: a.string(),
-    pregnancy: a.boolean(),
-    length: a.integer(),
-    description: a.string(),
-  })
-});
-```
+MECO's `Observation` (run `export-schema` for the full, current field list):
 
 **Excel Sheet (Named "Observation"):**
 
-| Local Id | Country | Date       | Species          | Count | Reporter    | Photographer | Stage    | Sex    | Condition | Pregnancy | Length | Description        |
-|----------|---------|------------|------------------|-------|-------------|--------------|----------|--------|-----------|-----------|--------|--------------------|
-| 1001     | USA     | 15/06/2023 | Atlantic Salmon  | 1     | reporter_1  | photo_100    | Adult    | Female | Alive     | Y         | 150    | Swimming upstream  |
-| 1002     | Canada  | 2023-06-15 | Rainbow Trout    | 5     | reporter_2  |              | Adult    | Male   | Alive     |           |        | Group in river     |
-| 1003     | Mexico  | 15-06-2023 | Pacific Mackerel | 1     | reporter_1  | photo_101    | Juvenile | Male   | Dead      | N         | 45     | Caught in net      |
+| Group  | Sequential Id | Date       | Country    | Site   | Species          | Count | Reporter | Photographer | individualGroups.stage | individualGroups.sex | Pregnancy |
+|--------|---------------|------------|------------|--------|------------------|-------|----------|--------------|------------------------|----------------------|-----------|
+| ISRAEL | 1001          | 15/06/2023 | Israel Med | Haifa  | Carcharhinus sp. | 1     | Dana Levi | Dana Levi   | ADULT                  | FEMALE               | Y         |
+| ISRAEL | 1002          | 2023-06-15 | Israel Med | Ashdod | Carcharhinus sp. | 2     | Dana Levi | Dana Levi   | ADULT - JUVENILE       | MALE - FEMALE        |           |
+
+The values are illustrative: use the names that exist in your backend.
 
 **Notes:**
-- Multiple date formats work: `15/06/2023`, `2023-06-15`, `15-06-2023`
-- `Reporter` column contains foreign key (reporter_1 must exist in Reporter model)
-- Boolean `Pregnancy` accepts `Y` (true) and `N` (false)
-- Empty values for optional fields are OK
-- Mixed data types: numbers, text, dates, booleans, foreign keys
+- `Group` decides the owning team and is required
+- The tool submits each observation and then approves it, so it needs a `SUPER_ADMINS` account
+- Columns the submission does not accept (`checkDate`, `checkedByUser`, `reviewStatus`, `deletedAt`, …) are listed in a warning and not migrated; the check date becomes the import time and the checker the importing account
+- `sequentialId` is not checked for uniqueness by the backend, and the app numbers new observations after the highest one imported
+- `Country`, `Site`, `Species`, `Reporter` and `Photographer` are foreign keys; `Photographer` refers to the `Reporter` model
 
 ### Example 3: Array and Enum Fields
 

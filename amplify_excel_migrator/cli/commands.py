@@ -195,6 +195,7 @@ def run_interactive_migration(orchestrator, progress_reporter, excel_path):
             total_rows=sheet_plan.total_rows,
             parsing_failures=parsing_failures,
             upload_failures=upload_failures,
+            skipped_count=sheet_result.skipped_count,
         )
 
     _display_migration_summary(plan, result, excel_path, progress_reporter)
@@ -206,7 +207,12 @@ def _display_migration_summary(plan, result, excel_path, progress_reporter):
         sheet_name: [asdict(failure) for failure in failures] for sheet_name, failures in failures_by_sheet.items()
     }
 
-    progress_reporter.print_migration_summary(len(plan.sheets), result.total_success, summary_failures)
+    progress_reporter.print_migration_summary(
+        len(plan.sheets),
+        result.total_success,
+        summary_failures,
+        total_skipped=sum(sheet.skipped_count for sheet in result.sheets),
+    )
 
     if not any(failures_by_sheet.values()):
         return
@@ -425,12 +431,14 @@ def cmd_export_data(args=None):
     print("-" * 54)
 
     dataframes: dict[str, pd.DataFrame] = {}
+    failed_models: list[str] = []
 
     for model_name in model_names:
         try:
             records, primary_field = amplify_client.get_model_records(model_name, field_parser)
         except Exception as e:
             print(f"\n❌ Failed to fetch records for '{model_name}': {e}")
+            failed_models.append(model_name)
             continue
 
         if not records:
@@ -456,16 +464,19 @@ def cmd_export_data(args=None):
 
     if not dataframes:
         print("\n⚠️  No records found for any model.")
-        return
+    else:
+        with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+            for model_name, df in dataframes.items():
+                df.to_excel(writer, index=False, sheet_name=model_name)
 
-    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
-        for model_name, df in dataframes.items():
-            df.to_excel(writer, index=False, sheet_name=model_name)
+        print(f"\n✅ Exported to: {output_path}")
+        if is_multi:
+            total = sum(len(df) for df in dataframes.values())
+            print(f"💡 {len(dataframes)} model(s), {total} total records")
 
-    print(f"\n✅ Exported to: {output_path}")
-    if is_multi:
-        total = sum(len(df) for df in dataframes.values())
-        print(f"💡 {len(dataframes)} model(s), {total} total records")
+    if failed_models:
+        print(f"\n❌ Export is incomplete: {', '.join(failed_models)} could not be read.")
+        sys.exit(1)
 
 
 def main():
