@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Protocol
 
 from amplify_excel_migrator.core.permissions import editor_groups_for
+from .client import GraphQLError
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class TeamScope:
     review_mutation: Optional[str] = None
     review_args: Dict[str, str] = field(default_factory=dict)
     stamp_editor_groups: bool = False
+    status_fields: List[str] = field(default_factory=list)
 
     def submit_variables(self, record: Dict[str, Any], team_slug: str) -> Dict[str, Any]:
         variables = {key: value for key, value in record.items() if key in self.submit_args}
@@ -100,7 +102,10 @@ class TeamResolver:
         return {**record, EDITOR_GROUPS_FIELD: editor_groups_for(self.require_slug(record))}
 
     def _load(self) -> Dict[str, str]:
-        rows = self._lister.list_records_by_field("Group", "name", fields=["id", "name", "slug"])
+        try:
+            rows = self._lister.list_records_by_field("Group", "name", fields=["id", "name", "slug"])
+        except GraphQLError:
+            rows = None
         if rows is None:
             # Selecting `slug` fails outright if any Group row predates it, so fall back to
             # deriving the slug from the name, as the backend's own backfill does.

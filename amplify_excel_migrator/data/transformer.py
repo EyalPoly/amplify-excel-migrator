@@ -52,7 +52,9 @@ class DataTransformer:
         parsed_model_structure: Dict[str, Any],
         primary_field: str,
         fk_lookup_cache: Dict[str, Dict[str, Any]],
+        record_rows: Optional[List[Tuple[Dict, Dict]]] = None,
     ) -> Tuple[List[Dict], Dict[str, Dict], List[Dict]]:
+        """`record_rows`, if given, collects each record with the row it came from."""
         records = []
         row_dict_by_primary = {}
         failed_rows = []
@@ -66,6 +68,8 @@ class DataTransformer:
                 record = self.transform_row_to_record(row_dict, parsed_model_structure, fk_lookup_cache)
                 if record:
                     records.append(record)
+                    if record_rows is not None:
+                        record_rows.append((record, row_dict.copy()))
                     # Key by the parsed value (not the raw one) so upload-failure lookups,
                     # which report the parsed value, always find their original row.
                     row_dict_by_primary[str(record.get(primary_field, primary_field_value))] = row_dict.copy()
@@ -132,8 +136,11 @@ class DataTransformer:
 
         if field.get("is_custom_type"):
             custom_type_fields = field.get("custom_type_fields", [])
+            columns = self._custom_type_columns(row_dict, field)
+            if columns is None:
+                return None
             return self.field_parser.build_custom_type_from_columns(
-                pd.Series(row_dict), custom_type_fields, field["type"], self.fill_unknown
+                pd.Series(columns), custom_type_fields, field["type"], self.fill_unknown
             )
 
         if field_name not in row_dict or pd.isna(row_dict[field_name]):
@@ -168,6 +175,27 @@ class DataTransformer:
                     kind="parse",
                 )
             return result
+
+    @staticmethod
+    def _custom_type_columns(row_dict: Dict, field: Dict[str, Any]) -> Optional[Dict]:
+        """The columns a custom type is built from: `<field>.<name>` ones if present, else bare names."""
+        name = field["name"]
+        prefix = f"{name}."
+        if name in row_dict and pd.notna(row_dict[name]):
+            raise ValueError(f"Column '{name}' can't be imported as one cell; use '{prefix}<field>' columns")
+
+        dotted = {key: value for key, value in row_dict.items() if str(key).startswith(prefix)}
+        if not dotted:
+            return row_dict
+
+        known = {prefix + sub_field["name"] for sub_field in field.get("custom_type_fields", [])}
+        unknown = sorted(set(dotted) - known)
+        if unknown:
+            raise ValueError(f"Unknown column(s) for {field['type']}: {', '.join(unknown)}")
+
+        columns = {key[len(prefix) :]: value for key, value in dotted.items() if pd.notna(value)}
+        # Entirely blank columns mean the row has no entry, unless the field is required.
+        return columns if columns or field["is_required"] else None
 
     @staticmethod
     def _get_related_model(field: Dict[str, Any]) -> str:

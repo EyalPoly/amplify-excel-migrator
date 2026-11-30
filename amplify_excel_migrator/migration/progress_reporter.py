@@ -11,9 +11,12 @@ class ProgressReporter:
         total_rows: int,
         parsing_failures: int,
         upload_failures: int,
+        skipped_count: int = 0,
     ) -> None:
         print(f"=== Upload of Excel sheet: {sheet_name} Complete ===")
         print(f"✅ Success: {success_count}")
+        if skipped_count:
+            print(f"⏭️  Skipped (already exist): {skipped_count}")
         total_failures = parsing_failures + upload_failures
         print(f"❌ Failed: {total_failures} (Parsing: {parsing_failures}, Upload: {upload_failures})")
         print(f"📊 Total: {total_rows}")
@@ -23,6 +26,7 @@ class ProgressReporter:
         sheets_processed: int,
         total_success: int,
         failures_by_sheet: Dict[str, List[Dict]],
+        total_skipped: int = 0,
     ) -> None:
         total_failed = sum(len(failures) for failures in failures_by_sheet.values())
 
@@ -31,6 +35,8 @@ class ProgressReporter:
         print("=" * 60)
         print(f"📊 Sheets processed: {sheets_processed}")
         print(f"✅ Total successful: {total_success}")
+        if total_skipped:
+            print(f"⏭️  Total skipped (already exist): {total_skipped}")
         print(f"❌ Total failed: {total_failed}")
 
         if (total_success + total_failed) > 0:

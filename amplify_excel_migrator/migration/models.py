@@ -1,7 +1,7 @@
 """Structured plan and result objects for the headless migration engine."""
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -33,6 +33,8 @@ class SheetPlan:
     parsing_failures: List[RecordFailure]
     parsed_model_structure: Optional[Dict[str, Any]]
     row_dict_by_primary: Dict[str, Dict[str, Any]]
+    # (record, source row) pairs; several rows can share a primary value.
+    record_rows: List[Tuple[Any, Dict[str, Any]]] = field(default_factory=list)
 
 
 @dataclass
@@ -45,6 +47,7 @@ class SheetResult:
     sheet_name: str
     success_count: int
     failures: List[RecordFailure]
+    skipped_count: int = 0
 
 
 @dataclass

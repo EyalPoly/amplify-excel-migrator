@@ -58,8 +58,9 @@ class MigrationOrchestrator:
                 row_dict_by_primary={},
             )
 
+        record_rows: List[Tuple[Any, Dict[str, Any]]] = []
         records, row_dict_by_primary, parsing_failures = self._transform_rows_to_records(
-            df, parsed_model_structure, sheet_name
+            df, parsed_model_structure, sheet_name, record_rows
         )
         return SheetPlan(
             sheet_name=sheet_name,
@@ -71,6 +72,7 @@ class MigrationOrchestrator:
             parsing_failures=parsing_failures,
             parsed_model_structure=parsed_model_structure,
             row_dict_by_primary=row_dict_by_primary,
+            record_rows=record_rows,
         )
 
     def execute(self, plan: MigrationPlan, selected_sheets: Optional[Set[str]] = None) -> MigrationResult:
@@ -93,9 +95,12 @@ class MigrationOrchestrator:
             sheet_plan.records, sheet_plan.sheet_name, sheet_plan.parsed_model_structure
         )
 
+        row_by_record = {id(record): row for record, row in sheet_plan.record_rows}
         for failed_upload in failed_uploads:
-            primary_value = str(failed_upload["primary_field_value"])
-            original_row = sheet_plan.row_dict_by_primary.get(primary_value, {})
+            original_row = row_by_record.get(id(failed_upload.get("record")))
+            if original_row is None:
+                primary_value = str(failed_upload["primary_field_value"])
+                original_row = sheet_plan.row_dict_by_primary.get(primary_value, {})
             failures.append(
                 RecordFailure(
                     primary_field=failed_upload["primary_field"],
@@ -109,6 +114,8 @@ class MigrationOrchestrator:
             sheet_name=sheet_plan.sheet_name,
             success_count=success_count,
             failures=failures,
+            # Records neither created nor failed already existed.
+            skipped_count=max(0, len(sheet_plan.records) - success_count - len(failed_uploads)),
         )
 
     def _transform_rows_to_records(
@@ -116,6 +123,7 @@ class MigrationOrchestrator:
         df: pd.DataFrame,
         parsed_model_structure: Dict[str, Any],
         sheet_name: str,
+        record_rows: Optional[List[Tuple[Any, Dict[str, Any]]]] = None,
     ) -> Tuple[List[Any], Dict[str, Dict], List[RecordFailure]]:
         df = df.drop(columns=["ERROR"], errors="ignore").rename(columns=self.data_transformer.to_camel_case)
         primary_field, _, _ = self.amplify_client.get_primary_field_name(sheet_name, parsed_model_structure)
@@ -126,7 +134,11 @@ class MigrationOrchestrator:
             fk_lookup_cache = self.amplify_client.build_foreign_key_lookups(df, parsed_model_structure)
 
         records, row_dict_by_primary, failed_rows = self.data_transformer.transform_rows_to_records(
-            df, parsed_model_structure, primary_field, fk_lookup_cache
+            df,
+            parsed_model_structure,
+            primary_field,
+            fk_lookup_cache,
+            record_rows=record_rows,
         )
 
         parsing_failures = [
