@@ -890,3 +890,38 @@ class TestBuildCustomTypeFromColumns:
 
         with pytest.raises(ValueError, match="count"):
             parser.build_custom_type_from_columns(row, custom_type_fields, "IndividualGroup", fill_unknown=False)
+
+
+class TestNumberRanges:
+    """A dash range in a top-level number field: summed by default, averaged with average_ranges."""
+
+    FLOAT = {"name": "depth", "type": "Float", "is_enum": False}
+    INT = {"name": "distance", "type": "Int", "is_enum": False}
+
+    def test_sums_a_range_by_default(self):
+        assert FieldParser().parse_field_input(self.FLOAT, "depth", "12-25") == 37.0
+
+    def test_averages_a_range_when_asked(self):
+        assert FieldParser().parse_field_input(self.FLOAT, "depth", "12-25", average_ranges=True) == 18.5
+
+    def test_averages_decimal_parts(self):
+        assert FieldParser().parse_field_input(self.FLOAT, "depth", "2.5-3", average_ranges=True) == 2.75
+
+    def test_int_mean_rounds_half_up(self):
+        parser = FieldParser()
+        assert parser.parse_field_input(self.INT, "distance", "25-26", average_ranges=True) == 26
+        assert parser.parse_field_input(self.INT, "distance", "70-150", average_ranges=True) == 110
+
+    @pytest.mark.parametrize("value", [pd.Timestamp(2026, 5, 4), "2026-05-04 00:00:00"])
+    def test_averages_a_range_pandas_read_as_a_date(self, value):
+        assert FieldParser().parse_field_input(self.FLOAT, "depth", value, average_ranges=True) == 4.5
+
+    def test_still_sums_a_range_pandas_read_as_a_date_by_default(self):
+        assert FieldParser().parse_field_input(self.FLOAT, "depth", pd.Timestamp(2026, 5, 4)) == 9.0
+
+    @pytest.mark.parametrize("average_ranges", [False, True])
+    def test_keeps_the_sign_of_a_negative_number(self, average_ranges):
+        assert FieldParser().parse_field_input(self.FLOAT, "depth", "-5", average_ranges=average_ranges) == -5.0
+
+    def test_leaves_a_plain_decimal_in_an_int_field_truncated(self):
+        assert FieldParser().parse_field_input(self.INT, "distance", "2.7", average_ranges=True) == 2
