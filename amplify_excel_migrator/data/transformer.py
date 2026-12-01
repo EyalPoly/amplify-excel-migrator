@@ -126,15 +126,17 @@ class DataTransformer:
     @staticmethod
     def _group_total_fields(parsed_model_structure: Dict[str, Any]) -> Set[str]:
         """
-        Names shared with a sub-field of a custom-type list (e.g. `count` next to `individualGroups`).
-        A dash in that column splits the row into groups, so the top-level value is their total and
-        its parts are summed; every other number range is averaged.
+        Top-level fields that a custom-type list also has (e.g. `count` and `individualGroups.count`).
+        The top-level value is the total of the groups, so a dash range in it is summed and a single value
+        is divided between the groups a dash elsewhere creates; every other number range is averaged.
         """
+        top_level_names = {field["name"] for field in parsed_model_structure["fields"]}
         return {
             sub_field["name"]
             for field in parsed_model_structure["fields"]
             if field.get("is_custom_type") and field.get("is_list")
             for sub_field in field.get("custom_type_fields", [])
+            if sub_field["name"] in top_level_names
         }
 
     def parse_input(
@@ -156,7 +158,11 @@ class DataTransformer:
             if columns is None:
                 return None
             return self.field_parser.build_custom_type_from_columns(
-                pd.Series(columns), custom_type_fields, field["type"], self.fill_unknown
+                pd.Series(columns),
+                custom_type_fields,
+                field["type"],
+                self.fill_unknown,
+                total_fields=(group_totals or set()) if field.get("is_list") else set(),
             )
 
         if field_name not in row_dict or pd.isna(row_dict[field_name]):

@@ -1,4 +1,4 @@
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Collection, List, Optional
 import logging
 import math
 import pandas as pd
@@ -158,11 +158,22 @@ class FieldParser:
         return False
 
     def build_custom_type_from_columns(
-        self, row: pd.Series, custom_type_fields: list, custom_type_name: str, fill_unknown: bool = False
+        self,
+        row: pd.Series,
+        custom_type_fields: list,
+        custom_type_name: str,
+        fill_unknown: bool = False,
+        total_fields: Collection[str] = (),
     ) -> Optional[list]:
-        """Build custom type objects from Excel columns, handling multi-value fields"""
+        """
+        Build custom type objects from Excel columns; a dash in a column splits the row into groups.
+        `total_fields` are whole-number fields whose single value covers all the groups, so it is divided
+        between them rather than copied into each.
+        """
 
         field_values, max_count = self._collect_custom_type_fields_values(row, custom_type_fields)
+        if max_count > 1:
+            max_count = self._divide_totals(custom_type_fields, custom_type_name, field_values, max_count, total_fields)
 
         custom_type_objects = self._build_custom_type_objects(
             row, custom_type_fields, custom_type_name, field_values, max_count, fill_unknown
@@ -195,6 +206,76 @@ class FieldParser:
                 field_values[custom_field_name] = [None]
 
         return field_values, max_count
+
+    def _divide_totals(
+        self,
+        custom_type_fields: list,
+        custom_type_name: str,
+        field_values: Dict[str, list],
+        group_count: int,
+        total_fields: Collection[str],
+    ) -> int:
+        """
+        Divides each single total between the groups, extras to the first ones (3 over 2 groups -> 2, 1).
+        A total smaller than the group count can't give every group a member, so the groups are merged
+        into one with mean values. Returns the resulting group count.
+        """
+        totals = {
+            field["name"]: self._parse_group_value(field, field_values[field["name"]][0])
+            for field in custom_type_fields
+            if field["name"] in total_fields
+            and field["type"] in ("Int", "Integer")
+            and len(field_values[field["name"]]) == 1
+            and field_values[field["name"]][0] is not None
+        }
+        if not totals:
+            return group_count
+
+        if min(totals.values()) < group_count:
+            self._merge_groups(custom_type_fields, custom_type_name, field_values, totals)
+            return 1
+
+        for name, total in totals.items():
+            share, extra = divmod(total, group_count)
+            field_values[name] = [share + 1 if i < extra else share for i in range(group_count)]
+        return group_count
+
+    def _merge_groups(
+        self,
+        custom_type_fields: list,
+        custom_type_name: str,
+        field_values: Dict[str, list],
+        totals: Dict[str, int],
+    ) -> None:
+        total_text = ", ".join(f"{name} {total}" for name, total in totals.items())
+        ranges = {}
+        for field in custom_type_fields:
+            name = field["name"]
+            parts = field_values[name]
+            if len(parts) == 1:
+                continue
+            ranges[name] = "-".join(parts)
+            if field["type"] in ("Int", "Integer", "Float"):
+                field_values[name] = [self._parse_group_value(field, ranges[name], average_ranges=True)]
+                continue
+            distinct = {self._parse_group_value(field, part) for part in parts}
+            if len(distinct) > 1:
+                raise ValueError(
+                    f"'{name}' differs between the {custom_type_name} groups ({ranges[name]}), "
+                    f"but {total_text} is less than the number of groups"
+                )
+            field_values[name] = [distinct.pop()]
+
+        logger.warning(
+            f"{total_text} is less than the number of {custom_type_name} groups, "
+            f"so they were merged into one with mean values ({', '.join(f'{n}: {r}' for n, r in ranges.items())})"
+        )
+
+    def _parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
+        parsed_value = self.parse_field_input(field, field["name"], value, average_ranges=average_ranges)
+        if parsed_value is None:
+            raise ValueError(f"'{field['name']}' could not be parsed as {field['type']} (value: '{value}')")
+        return parsed_value
 
     @staticmethod
     def _default_for_field(field: dict) -> Any:
@@ -248,12 +329,7 @@ class FieldParser:
                     else:
                         continue
 
-                parsed_value = self.parse_field_input(custom_field, custom_field_name, value)
-                if parsed_value is None:
-                    raise ValueError(
-                        f"'{custom_field_name}' could not be parsed as {custom_field['type']} (value: '{value}')"
-                    )
-                obj[custom_field_name] = parsed_value
+                obj[custom_field_name] = self._parse_group_value(custom_field, value)
 
             if obj:
                 custom_type_objects.append(obj)

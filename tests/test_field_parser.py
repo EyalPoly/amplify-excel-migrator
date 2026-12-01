@@ -892,6 +892,78 @@ class TestBuildCustomTypeFromColumns:
             parser.build_custom_type_from_columns(row, custom_type_fields, "IndividualGroup", fill_unknown=False)
 
 
+class TestGroupTotals:
+    """A single total (`count`) on a row that a dash splits into groups is divided between the groups."""
+
+    FIELDS = [
+        {"name": "count", "type": "Int", "is_required": True, "is_enum": False, "is_scalar": True},
+        {"name": "sex", "type": "Sex", "is_required": False, "is_enum": True, "is_scalar": False},
+        {"name": "width", "type": "Float", "is_required": False, "is_enum": False, "is_scalar": True},
+        {"name": "length", "type": "Float", "is_required": False, "is_enum": False, "is_scalar": True},
+        {"name": "age", "type": "Int", "is_required": False, "is_enum": False, "is_scalar": True},
+    ]
+
+    def _build(self, row, total_fields=("count",), fill_unknown=False):
+        return FieldParser().build_custom_type_from_columns(
+            pd.Series(row), self.FIELDS, "IndividualGroup", fill_unknown, total_fields=total_fields
+        )
+
+    @pytest.mark.parametrize(
+        "count, width, expected_counts",
+        [
+            (3, "40-60", [2, 1]),
+            (40, "40-60", [20, 20]),
+            (2, "40-60", [1, 1]),
+            (5, "40-50-60", [2, 2, 1]),
+            (7, "40-50-60", [3, 2, 2]),
+        ],
+    )
+    def test_divides_the_total_with_the_remainder_in_the_first_groups(self, count, width, expected_counts):
+        groups = self._build({"count": count, "width": width})
+
+        assert [g["count"] for g in groups] == expected_counts
+
+    def test_keeps_each_group_its_own_size(self):
+        assert self._build({"count": 3, "width": "40-60"}) == [{"count": 2, "width": 40.0}, {"count": 1, "width": 60.0}]
+
+    @pytest.mark.parametrize("count", [3.0, "3", " 3 "])
+    def test_reads_a_total_pandas_gave_as_a_float_or_string(self, count):
+        assert [g["count"] for g in self._build({"count": count, "width": "40-60"})] == [2, 1]
+
+    def test_keeps_a_total_that_is_already_split(self):
+        assert [g["count"] for g in self._build({"count": "3-2", "width": "40-60"})] == [3, 2]
+
+    def test_copies_a_value_that_is_not_a_total(self):
+        assert [g["count"] for g in self._build({"count": 3, "width": "40-60"}, total_fields=())] == [3, 3]
+
+    def test_one_group_with_the_mean_size_when_fewer_animals_than_groups(self):
+        assert self._build({"count": 1, "width": "50-100", "length": "80-130"}) == [
+            {"count": 1, "width": 75.0, "length": 105.0}
+        ]
+
+    def test_collapsed_whole_number_mean_rounds_half_up(self):
+        assert self._build({"count": 1, "age": "2-3"}) == [{"count": 1, "age": 3}]
+
+    def test_collapses_a_non_number_value_that_is_the_same_in_every_group(self):
+        assert self._build({"count": 1, "sex": "female - female", "width": "50-100"}) == [
+            {"count": 1, "sex": "FEMALE", "width": 75.0}
+        ]
+
+    def test_refuses_to_collapse_groups_that_differ_in_a_non_number_value(self):
+        with pytest.raises(ValueError, match="sex"):
+            self._build({"count": 1, "sex": "male-female", "width": "50-100"})
+
+    def test_an_unparseable_total_still_fails_as_a_parse_error(self):
+        with pytest.raises(ValueError, match="'count' could not be parsed as Int"):
+            self._build({"count": "dozens", "width": "40-60"})
+
+    def test_a_blank_total_is_filled_per_group_as_before(self):
+        assert self._build({"width": "40-60"}, fill_unknown=True) == [
+            {"count": 0, "width": 40.0},
+            {"count": 0, "width": 60.0},
+        ]
+
+
 class TestNumberRanges:
     """A dash range in a top-level number field: summed by default, averaged with average_ranges."""
 

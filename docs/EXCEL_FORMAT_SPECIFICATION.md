@@ -243,6 +243,7 @@ addresses: [
 - Use dash notation (`value1 - value2`) to specify multiple instances
 - All fields for the same instance index are grouped together
 - Required fields within custom types must have values for each instance
+- A single value is copied into every instance, except a total such as `count`, which is divided between them (see "Dash Notation in Numbers")
 - `<field>` is the model field that holds the custom type, e.g. `individualGroups.stage`
 - Bare names (`stage`, `count`) are also read when the sheet has no `<field>.` columns. A bare name that is also a field of the model (such as `count`) then supplies both
 - Once any `<field>.` column exists, only those columns are read; an unknown sub-field, or a value in a column named just `<field>`, is an error
@@ -493,8 +494,15 @@ Exception: a field named like a sub-field of a list of custom types (e.g. `count
 so the top-level value is their total.
 ```
 In a custom type's own columns a dash splits instances (see "Multiple instances" above), so a size range like
-`width: 20-45` there becomes two groups, each with the row's full count. Put a single value in those columns
-and keep the range in comments.
+`width: 20-45` there becomes two groups. A whole-number sub-field that is also a field of the model (such as
+`count`) is the total of the groups: a single value is divided between them, extras to the first groups.
+```
+count: 3,  width: 20-45   →  [{count: 2, width: 20}, {count: 1, width: 45}]
+count: 1,  width: 50-100  →  [{count: 1, width: 75}]           (fewer than one per group: merged, mean values)
+count: 3-2, width: 20-45  →  [{count: 3, width: 20}, {count: 2, width: 45}]   (already split: kept)
+```
+Merging keeps only the mean, so note the range in comments if it matters. A non-number value that differs
+between the groups being merged (`sex: M-F` with `count: 1`) fails the row.
 
 **2. Array Empty Element Skipping:**
 ```

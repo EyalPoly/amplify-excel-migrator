@@ -48,7 +48,7 @@ The reference lists every model, field name, type, required (`!`) flag, enum val
 - Custom types: one column per sub-field via dot notation (`individualGroups.stage`); for a *list* of custom types use ` - ` dash-separated values per column. Once dotted columns exist, bare names are ignored for that type.
 - `AWSDateTime` keeps the time; values without a zone are taken as UTC.
 
-**Number ranges:** a range like `12-25` in a top-level number column is stored as its mean (`18.5`; Int fields round half up), including ranges Excel turned into dates. The exception is a total of custom-type groups (`count` next to `individualGroups`), which sums: `3-2` → `5`. In custom-type columns (`length`, `diskLength`, `width`, …) a dash splits the row into groups, each with the full count, so a size range there doubles the animals; put one value (e.g. the mean) and keep the range in `comments`.
+**Number ranges:** a range like `12-25` in a top-level number column is stored as its mean (`18.5`; Int fields round half up), including ranges Excel turned into dates. The exception is a total of custom-type groups (`count` next to `individualGroups`), which sums: `3-2` → `5`. In custom-type columns (`length`, `diskLength`, `width`, …) a dash splits the row into groups, and a single `count` is divided between them, extras to the first groups (`count 3`, `width 40-60` → 2 animals at 40 and 1 at 60). With fewer animals than groups (`count 1`, `width 50-100`) the tool merges them into one group at the mean size and drops the range, so add the range to `comments` yourself. A different non-number value per group in that case (`sex M-F` with `count 1`) fails the row.
 
 ## Required & missing data
 
@@ -69,7 +69,7 @@ Leave *optional* missing fields as **empty cells** — never `"N/A"`, `"-"`, or 
 - [ ] FK columns named without `Id`; values are the parent's identifying value, not UUIDs
 - [ ] FK parent records already exist in backend
 - [ ] Required (`!`) fields non-blank, or `fill_unknown`/`default_fk_values` configured
-- [ ] Dates, booleans, lists, enums in an accepted format; no `|` in lists, no size ranges in custom-type columns
+- [ ] Dates, booleans, lists, enums in an accepted format; no `|` in lists; size ranges with fewer animals than groups have the range noted in `comments`
 - [ ] Migrate a small subset first to confirm mapping before the full file
 
 After migrating, `amplify-migrator export-data` plus the failed-records workbook let you fix and re-upload rejected rows.
