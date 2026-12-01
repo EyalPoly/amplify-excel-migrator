@@ -484,10 +484,17 @@ Item 3:
 
 **1. Dash Notation in Numbers:**
 ```
-Input: "2-2" in an Int field
-Behavior: Interpreted as 2+2 = 4
-Reason: Historical parsing logic
+Input: "12-25" in a Float or Int field
+Behavior: The mean of the range, 18.5. An Int field rounds half up ("25-26" → 26).
+          A range Excel turned into a date ("4-5" → 4 May) is read back as that range (4.5).
+
+Exception: a field named like a sub-field of a list of custom types (e.g. `count` next to
+`individualGroups`) sums its parts: "3-2" → 5. A dash there also splits the row into groups,
+so the top-level value is their total.
 ```
+In a custom type's own columns a dash splits instances (see "Multiple instances" above), so a size range like
+`width: 20-45` there becomes two groups, each with the row's full count. Put a single value in those columns
+and keep the range in comments.
 
 **2. Array Empty Element Skipping:**
 ```

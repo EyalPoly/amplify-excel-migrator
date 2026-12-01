@@ -2,7 +2,7 @@
 
 import logging
 import re
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Dict, Any, Optional, List, Set, Tuple
 
 import pandas as pd
 
@@ -102,10 +102,11 @@ class DataTransformer:
     ) -> Optional[Dict]:
         model_record = {}
         field_errors: List[FieldError] = []
+        group_totals = self._group_total_fields(parsed_model_structure)
 
         for field in parsed_model_structure["fields"]:
             try:
-                input_value = self.parse_input(row_dict, field, fk_lookup_cache)
+                input_value = self.parse_input(row_dict, field, fk_lookup_cache, group_totals)
                 if input_value is not None:
                     model_record[field["name"]] = input_value
             except FieldParseError as e:
@@ -122,11 +123,26 @@ class DataTransformer:
 
         return model_record
 
+    @staticmethod
+    def _group_total_fields(parsed_model_structure: Dict[str, Any]) -> Set[str]:
+        """
+        Names shared with a sub-field of a custom-type list (e.g. `count` next to `individualGroups`).
+        A dash in that column splits the row into groups, so the top-level value is their total and
+        its parts are summed; every other number range is averaged.
+        """
+        return {
+            sub_field["name"]
+            for field in parsed_model_structure["fields"]
+            if field.get("is_custom_type") and field.get("is_list")
+            for sub_field in field.get("custom_type_fields", [])
+        }
+
     def parse_input(
         self,
         row_dict: Dict,
         field: Dict[str, Any],
         fk_lookup_cache: Dict[str, Dict[str, Any]],
+        group_totals: Optional[Set[str]] = None,
     ) -> Any:
         field_name = field["name"][:-2] if field["is_id"] else field["name"]
 
@@ -166,7 +182,9 @@ class DataTransformer:
         elif field["is_list"] and field["is_scalar"]:
             return self.field_parser.parse_scalar_array(field, field_name, row_dict[field_name])
         else:
-            result = self.field_parser.parse_field_input(field, field_name, value)
+            result = self.field_parser.parse_field_input(
+                field, field_name, value, average_ranges=field_name not in (group_totals or set())
+            )
             if result is None:
                 raise FieldParseError(
                     f"'{field_name}' could not be parsed as {field['type']} (value: '{value}')",

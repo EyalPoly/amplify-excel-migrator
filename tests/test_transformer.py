@@ -12,7 +12,7 @@ from amplify_excel_migrator.schema import FieldParser
 def mock_field_parser():
     parser = MagicMock()
     parser.clean_input.side_effect = lambda x: x
-    parser.parse_field_input.side_effect = lambda field, name, value: value
+    parser.parse_field_input.side_effect = lambda field, name, value, **kwargs: value
     parser.parse_scalar_array.side_effect = lambda field, name, value: (
         value.split(",") if isinstance(value, str) else value
     )
@@ -292,7 +292,7 @@ class TestTransformRowToRecord:
             ]
         }
 
-        def parse_side_effect(row, field, cache):
+        def parse_side_effect(row, field, cache, group_totals=None):
             if field["name"] == "depth":
                 raise ValueError("'depth' could not be parsed as Float (value: 'bad')")
             if field["name"] == "temperature":
@@ -374,7 +374,7 @@ class TestTransformRowToRecord:
         """The loop must not stop at the first failing field."""
         call_order = []
 
-        def parse_side_effect(row, field, cache):
+        def parse_side_effect(row, field, cache, group_totals=None):
             call_order.append(field["name"])
             if field["name"] == "depth":
                 raise ValueError("bad depth")
@@ -515,7 +515,7 @@ class TestTransformRowToRecord:
             ]
         }
 
-        def raise_on_bad(row, field, cache):
+        def raise_on_bad(row, field, cache, group_totals=None):
             if field["name"] in ("depth", "temperature"):
                 raise ValueError(f"'{field['name']}' could not be parsed as Float (value: 'bad')")
             return row.get(field["name"])
@@ -1390,3 +1390,65 @@ class TestFillUnknown:
         }
         with pytest.raises(ValueError, match="count"):
             transformer.parse_input({}, field, {})
+
+
+class TestNumberRangesPerField:
+    """A top-level field that totals a list of custom-type groups sums its dash parts; other numbers average."""
+
+    @staticmethod
+    def _model():
+        def scalar(name, type_):
+            return {
+                "name": name,
+                "type": type_,
+                "is_id": False,
+                "is_required": False,
+                "is_list": False,
+                "is_scalar": True,
+                "is_enum": False,
+                "is_custom_type": False,
+            }
+
+        group_fields = [
+            {"name": "count", "type": "Int", "is_required": True, "is_enum": False, "is_scalar": True},
+            {"name": "width", "type": "Float", "is_required": False, "is_enum": False, "is_scalar": True},
+        ]
+        return {
+            "fields": [
+                scalar("count", "Int"),
+                scalar("depth", "Float"),
+                scalar("distance", "Int"),
+                {
+                    "name": "individualGroups",
+                    "type": "IndividualGroup",
+                    "is_id": False,
+                    "is_required": False,
+                    "is_list": True,
+                    "is_scalar": False,
+                    "is_enum": False,
+                    "is_custom_type": True,
+                    "custom_type_fields": group_fields,
+                },
+            ]
+        }
+
+    def test_sums_the_group_total_and_averages_other_numbers(self):
+        transformer = DataTransformer(field_parser=FieldParser())
+        row = {"count": "3-2", "depth": "12-25", "distance": "50-150", "width": "40-60"}
+
+        record = transformer.transform_row_to_record(row, self._model(), {})
+
+        assert record["count"] == 5
+        assert record["depth"] == 18.5
+        assert record["distance"] == 100
+        assert record["individualGroups"] == [{"count": 3, "width": 40.0}, {"count": 2, "width": 60.0}]
+
+    def test_averages_every_number_when_the_model_has_no_custom_type_list(self):
+        transformer = DataTransformer(field_parser=FieldParser())
+        model = self._model()
+        model["fields"] = [f for f in model["fields"] if not f["is_custom_type"]]
+
+        record = transformer.transform_row_to_record({"count": "3-2", "depth": "12-25"}, model, {})
+
+        assert record["count"] == 3
+        assert record["depth"] == 18.5

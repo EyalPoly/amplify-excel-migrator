@@ -1,5 +1,6 @@
 from typing import Dict, Any, List, Optional
 import logging
+import math
 import pandas as pd
 import unicodedata
 from datetime import datetime
@@ -266,15 +267,18 @@ class FieldParser:
         input_value: Any,
         use_dash_notation: bool = False,
         index: Optional[int] = None,
+        average_ranges: bool = False,
     ) -> Any:
         if field["type"] in ["Int", "Integer"]:
             if use_dash_notation:
-                parsed_value = self.parse_number_dash_notation(input_value)
+                parsed_value = self.parse_number_dash_notation(input_value, average=average_ranges)
+                if average_ranges and self._dash_parts(input_value) is not None:
+                    return math.floor(parsed_value + 0.5)
                 return int(parsed_value)
             return int(input_value)
         elif field["type"] == "Float":
             if use_dash_notation:
-                parsed_value = self.parse_number_dash_notation(input_value)
+                parsed_value = self.parse_number_dash_notation(input_value, average=average_ranges)
                 return float(parsed_value)
             return float(input_value)
         elif field["type"] == "Boolean":
@@ -298,10 +302,14 @@ class FieldParser:
         else:
             return str(input_value).strip()
 
-    def parse_field_input(self, field: Dict[str, Any], field_name: str, input_value: Any) -> Any:
-        """Parse a single field value from Excel"""
+    def parse_field_input(
+        self, field: Dict[str, Any], field_name: str, input_value: Any, average_ranges: bool = False
+    ) -> Any:
+        """Parse a single field value from Excel; a number range "a-b" is summed, or averaged with average_ranges"""
         try:
-            return self._convert_single_value(field, field_name, input_value, use_dash_notation=True)
+            return self._convert_single_value(
+                field, field_name, input_value, use_dash_notation=True, average_ranges=average_ranges
+            )
         except (ValueError, TypeError) as e:
             logger.warning(
                 f"Failed to parse field '{field_name}' with value '{input_value}' (type: {type(input_value).__name__}) "
@@ -372,32 +380,39 @@ class FieldParser:
         return converted if converted else None
 
     @staticmethod
-    def parse_number_dash_notation(input_value: Any) -> int | float:
-        """
-        Parse number-dash notation like "2-2" to sum (4).
-        Handles cases where pandas auto-converted "2-2" to datetime.
-
-        Examples:
-        - "2-2" -> 4
-        - "2-2-2" -> 6
-        - datetime(2025, 2, 2) -> 4 (extracts month and day)
-        """
-
+    def _dash_parts(input_value: Any) -> Optional[List[float]]:
+        """The numbers of a dash range like "2-5", or None when the value isn't one."""
         if isinstance(input_value, (pd.Timestamp, datetime)):
             input_value = str(input_value)
+        if not isinstance(input_value, str):
+            return None
 
-        # Handle datetime strings that pandas created from "2-2" -> "2025-02-02 00:00:00"
-        if isinstance(input_value, str) and " " in input_value and ":" in input_value:
+        # Excel and pandas turn a range like "4-5" into a date ("2025-05-04 00:00:00");
+        # its month and day are the two ends of the range.
+        if " " in input_value and ":" in input_value:
             date_part = input_value.split(" ")[0]
             if "-" in date_part:
-                parts = date_part.split("-")
-                if len(parts) == 3:
-                    return sum([int(parts[1]), int(parts[2])])
-                else:
-                    return sum([int(p) for p in parts])
+                pieces = date_part.split("-")
+                return [float(pieces[1]), float(pieces[2])] if len(pieces) == 3 else [float(p) for p in pieces]
 
-        if isinstance(input_value, str) and "-" in str(input_value):
-            return sum([int(p.strip()) for p in str(input_value).split("-") if p.strip()])
+        pieces = [p.strip() for p in input_value.split("-") if p.strip()]
+        # a single piece is a plain (possibly negative) number, not a range
+        return [float(p) for p in pieces] if len(pieces) > 1 else None
+
+    @staticmethod
+    def parse_number_dash_notation(input_value: Any, average: bool = False) -> int | float:
+        """
+        Parse number-dash notation: a range is summed ("2-2" -> 4), or averaged when `average`
+        ("12-25" -> 18.5). Handles ranges pandas auto-converted to a datetime.
+
+        Examples:
+        - "2-2" -> 4, "2-2-2" -> 6
+        - "12-25" with average -> 18.5
+        - datetime(2025, 5, 4) -> 9, or 4.5 with average (the range "4-5")
+        """
+        parts = FieldParser._dash_parts(input_value)
+        if parts is not None:
+            return sum(parts) / len(parts) if average else sum(parts)
 
         return int(input_value) if isinstance(input_value, int) else float(input_value)
 
