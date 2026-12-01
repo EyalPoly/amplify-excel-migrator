@@ -1452,3 +1452,33 @@ class TestNumberRangesPerField:
 
         assert record["count"] == 3
         assert record["depth"] == 18.5
+
+    def test_divides_the_count_between_the_groups_a_size_range_creates(self):
+        transformer = DataTransformer(field_parser=FieldParser())
+
+        record = transformer.transform_row_to_record({"count": 3, "width": "40-60"}, self._model(), {})
+
+        assert record["count"] == 3
+        assert record["individualGroups"] == [{"count": 2, "width": 40.0}, {"count": 1, "width": 60.0}]
+
+    def test_one_group_with_the_mean_size_when_fewer_animals_than_groups(self):
+        transformer = DataTransformer(field_parser=FieldParser())
+
+        record = transformer.transform_row_to_record({"count": 1, "width": "50-100"}, self._model(), {})
+
+        assert record["count"] == 1
+        assert record["individualGroups"] == [{"count": 1, "width": 75.0}]
+
+    def test_copies_a_group_number_that_has_no_top_level_field(self):
+        transformer = DataTransformer(field_parser=FieldParser())
+        model = self._model()
+        model["fields"][-1]["custom_type_fields"].append(
+            {"name": "tagged", "type": "Int", "is_required": False, "is_enum": False, "is_scalar": True}
+        )
+
+        record = transformer.transform_row_to_record({"count": 3, "tagged": 2, "width": "40-60"}, model, {})
+
+        assert record["individualGroups"] == [
+            {"count": 2, "tagged": 2, "width": 40.0},
+            {"count": 1, "tagged": 2, "width": 60.0},
+        ]
