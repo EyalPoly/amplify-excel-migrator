@@ -1,8 +1,10 @@
-"""Deterministic driver: reconcile headers and resolve FK failures via single-shot LLM
-resolvers, with a human approving every proposal. No agentic loop."""
+"""Deterministic driver: reconcile headers, then resolve FK and missing-required failures via
+single-shot LLM resolvers, with a human approving every proposal. No agentic loop."""
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import pandas as pd
 
 from amplify_excel_migrator.agent.models import (
     AgentEvent,
@@ -56,12 +58,33 @@ def unmatched_headers(columns: List[str], fields: List[Dict[str, Any]]) -> Tuple
     return unmatched, uncovered
 
 
+def field_for_failure_column(column: str, fields: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The schema field a failure column reports on. The transformer reports an FK under the field name
+    minus 'Id' ('group' for groupId), so a column also matches an is_id field via '+Id'."""
+    by_name = {f["name"]: f for f in fields}
+    camel = DataTransformer.to_camel_case(column)
+    if camel in by_name:
+        return by_name[camel]
+    fk = by_name.get(f"{camel}Id")
+    return fk if fk is not None and fk.get("is_id") else None
+
+
+def workbook_column_for(df: Any, column: str) -> Optional[str]:
+    """The workbook header the transformer reads as `column`: it camelCases headers before parsing, so a
+    'Count' header carries the 'count' failure."""
+    for col in df.columns:
+        if DataTransformer.to_camel_case(str(col)) == column:
+            return str(col)
+    return None
+
+
 @dataclass
 class PipelineReport:
     uploaded: int = 0
     final_clean: bool = False
     needs_create: List[Dict[str, Any]] = field(default_factory=list)
     needs_human: List[Dict[str, Any]] = field(default_factory=list)
+    needs_value: List[Dict[str, Any]] = field(default_factory=list)
     unresolved_headers: List[Dict[str, Any]] = field(default_factory=list)
     remaining_groups: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -72,6 +95,21 @@ def _rename_id(sheet: str, current: str, new: str) -> str:
 
 def _mapping_id(sheet: str, column: str, from_value: Any, to_value: Any) -> str:
     return f"{sheet}:{column}:{from_value}->{to_value}"
+
+
+def _sample_rows(df: Any, limit: int = 3) -> List[Dict[str, Any]]:
+    return [{k: v for k, v in row.items() if pd.notna(v)} for row in df.head(limit).to_dict("records")]
+
+
+def _missing_value_question(sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any], why: str) -> str:
+    if schema_field.get("is_id"):
+        expected = f"a reference to an existing {schema_field.get('related_model') or 'related'} record; give its name"
+    else:
+        expected = f"of type {schema_field.get('type')}"
+    return (
+        f"Sheet '{sheet_name}': required field '{schema_field['name']}' is empty in {group['count']} row(s) "
+        f"and has no safe default ({why}). It is {expected}. What value should fill it?"
+    )
 
 
 class PreparationPipeline:
@@ -85,6 +123,7 @@ class PreparationPipeline:
         event_sink: Callable[[AgentEvent], None],
         header_resolver: Any,
         fk_resolver: Any,
+        missing_required_resolver: Any = None,
         max_rounds: int = 5,
         max_failure_groups: int = 50,
     ):
@@ -96,14 +135,17 @@ class PreparationPipeline:
         self.emit = event_sink
         self.header_resolver = header_resolver
         self.fk_resolver = fk_resolver
+        self.missing_required_resolver = missing_required_resolver
         self.max_rounds = max_rounds
         self.max_failure_groups = max_failure_groups
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
+        self._needs_value: List[Dict[str, Any]] = []
 
     def run(self) -> PipelineReport:
         self._needs_create = []
         self._needs_human = []
+        self._needs_value = []
         unresolved_headers = self._reconcile_headers()
         self._resolve_failures()
 
@@ -130,6 +172,7 @@ class PreparationPipeline:
             final_clean=failed_total == 0,
             needs_create=self._needs_create,
             needs_human=self._needs_human,
+            needs_value=self._needs_value,
             unresolved_headers=unresolved_headers,
             remaining_groups=remaining_groups,
         )
@@ -200,6 +243,7 @@ class PreparationPipeline:
 
     def _resolve_failures(self) -> None:
         seen_unresolved: set = set()
+        attempted_missing: set = set()
         prev_total: Optional[int] = None
         prev_picture: frozenset = frozenset()
         for _ in range(self.max_rounds):
@@ -215,7 +259,7 @@ class PreparationPipeline:
                     failure_keys.append(
                         (sheet.sheet_name, group["column"], str(group["value"]), group["kind"], group["count"])
                     )
-                    if group["kind"] == "fk_not_found" and group["closest_existing"]:
+                    if self._is_actionable(group):
                         actionable.append((sheet.sheet_name, group))
             self.emit(AgentEvent(kind="dry_run", payload={"total_failed_rows": total}))
 
@@ -231,60 +275,144 @@ class PreparationPipeline:
 
             progressed = False
             for sheet_name, group in actionable:
-                key = (sheet_name, group["column"], str(group["value"]))
-                res = self.fk_resolver.resolve(sheet_name, group["column"], group["value"], group["closest_existing"])
-                self.emit(
-                    AgentEvent(
-                        kind="fk_resolution",
-                        payload={
-                            "sheet": sheet_name,
-                            "column": group["column"],
-                            "value": group["value"],
-                            "action": res.action if res else "no_output",
-                            "to_value": res.to_value if res else None,
-                            "rationale": res.rationale if res else "",
-                        },
-                    )
-                )
-                if res is None:
-                    continue
-                if res.action == "map":
-                    if self._apply_fk_map(sheet_name, group, res, sheets):
-                        progressed = True
-                elif key not in seen_unresolved:
-                    seen_unresolved.add(key)
-                    record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
-                    (self._needs_create if res.action == "create" else self._needs_human).append(record)
+                if group["kind"] == "fk_not_found":
+                    progressed |= self._resolve_fk(sheet_name, group, sheets, seen_unresolved)
+                elif (sheet_name, group["column"]) not in attempted_missing:
+                    # A fill that worked removes the failure, so meeting it again means the default was
+                    # rejected or no value was given; asking again would only repeat the question.
+                    attempted_missing.add((sheet_name, group["column"]))
+                    progressed |= self._resolve_missing_required(sheet_name, group, sheets)
             if not progressed:
                 return
+
+    def _is_actionable(self, group: Dict[str, Any]) -> bool:
+        if group["kind"] == "fk_not_found":
+            return bool(group["closest_existing"])
+        return group["kind"] == "missing_required" and self.missing_required_resolver is not None
+
+    def _resolve_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], seen_unresolved: set) -> bool:
+        res = self.fk_resolver.resolve(sheet_name, group["column"], group["value"], group["closest_existing"])
+        self.emit(
+            AgentEvent(
+                kind="fk_resolution",
+                payload={
+                    "sheet": sheet_name,
+                    "column": group["column"],
+                    "value": group["value"],
+                    "action": res.action if res else "no_output",
+                    "to_value": res.to_value if res else None,
+                    "rationale": res.rationale if res else "",
+                },
+            )
+        )
+        if res is None:
+            return False
+        if res.action == "map":
+            return self._apply_fk_map(sheet_name, group, res, sheets)
+        key = (sheet_name, group["column"], str(group["value"]))
+        if key not in seen_unresolved:
+            seen_unresolved.add(key)
+            record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
+            (self._needs_create if res.action == "create" else self._needs_human).append(record)
+        return False
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
         if column is None:
             self._needs_human.append({"sheet": sheet_name, "column": group["column"], "value": group["value"]})
             return False
-        mid = _mapping_id(sheet_name, column, group["value"], res.to_value)
-        proposal = ValueMappingProposal(
-            summary=f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}",
-            mappings=[
-                ValueMapping(
-                    id=mid,
-                    sheet_name=sheet_name,
-                    column=column,
-                    from_value=group["value"],
-                    to_value=res.to_value,
-                    rationale=res.rationale,
-                )
-            ],
+        mapping = ValueMapping(
+            id=_mapping_id(sheet_name, column, group["value"], res.to_value),
+            sheet_name=sheet_name,
+            column=column,
+            from_value=group["value"],
+            to_value=res.to_value,
+            rationale=res.rationale,
         )
+        if not self._approve_mapping(mapping, f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}"):
+            return False
+        self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
+        return True
+
+    def _approve_mapping(self, mapping: ValueMapping, summary: str) -> bool:
+        self.emit(AgentEvent(kind="value_mapping_proposal", payload={"summary": summary, "mappings": [vars(mapping)]}))
+        result = self.approval.review_value_mappings(ValueMappingProposal(summary=summary, mappings=[mapping]))
+        return bool(result.is_approved(mapping.id))
+
+    def _resolve_missing_required(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
+        schema_field = field_for_failure_column(group["column"], self._fields_for(sheet_name))
+        if schema_field is None:
+            self._record_needs_value(sheet_name, group, "no schema field matches this column")
+            return False
+        resolver_field = {
+            "name": schema_field["name"],
+            "type": schema_field.get("type"),
+            "required": schema_field.get("is_required", False),
+            "is_id": schema_field.get("is_id", False),
+        }
+        res = self.missing_required_resolver.resolve(sheet_name, resolver_field, _sample_rows(sheets[sheet_name]))
         self.emit(
             AgentEvent(
-                kind="value_mapping_proposal",
-                payload={"summary": proposal.summary, "mappings": [vars(m) for m in proposal.mappings]},
+                kind="missing_required_resolution",
+                payload={
+                    "sheet": sheet_name,
+                    "column": group["column"],
+                    "field": schema_field["name"],
+                    "action": res.action if res else "no_output",
+                    "value": res.value if res else None,
+                    "rationale": res.rationale if res else "",
+                },
             )
         )
-        result = self.approval.review_value_mappings(proposal)
-        if result.is_approved(mid):
-            self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
-            return True
-        return False
+        if res is None:
+            self._record_needs_value(sheet_name, group, "resolver produced no output")
+            return False
+        if res.action == "default":
+            return self._fill_default(sheet_name, group, res, sheets)
+        return self._fill_from_human(sheet_name, group, schema_field, res.rationale, sheets)
+
+    def _fill_default(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
+        column = workbook_column_for(sheets[sheet_name], group["column"]) or group["column"]
+        mapping = ValueMapping(
+            id=_mapping_id(sheet_name, column, None, res.value),
+            sheet_name=sheet_name,
+            column=column,
+            from_value=None,
+            to_value=res.value,
+            rationale=res.rationale,
+        )
+        summary = f"Fill {group['count']} empty {column!r} cell(s) in {sheet_name} with {res.value!r}"
+        if not self._approve_mapping(mapping, summary):
+            self._record_needs_value(sheet_name, group, "default rejected")
+            return False
+        self._fill_missing(sheet_name, group["column"], res.value, sheets)
+        return True
+
+    def _fill_from_human(
+        self, sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any], why: str, sheets: Dict[str, Any]
+    ) -> bool:
+        question = _missing_value_question(sheet_name, group, schema_field, why)
+        answer = self.approval.answer(question).strip()
+        self.emit(
+            AgentEvent(
+                kind="human_answer",
+                payload={"sheet": sheet_name, "column": group["column"], "question": question, "answer": answer},
+            )
+        )
+        if not answer:
+            self._record_needs_value(sheet_name, group, "no answer given")
+            return False
+        self._fill_missing(sheet_name, group["column"], answer, sheets)
+        return True
+
+    def _fill_missing(self, sheet_name: str, failure_column: str, value: Any, sheets: Dict[str, Any]) -> None:
+        column = workbook_column_for(sheets[sheet_name], failure_column)
+        if column is None:
+            self.workbook.add_column(sheet_name, failure_column, value)
+        else:
+            self.workbook.apply_value_mapping(sheet_name, column, None, value)
+
+    def _record_needs_value(self, sheet_name: str, group: Dict[str, Any], reason: str) -> None:
+        self._needs_value.append(
+            {"sheet": sheet_name, "column": group["column"], "rows": group["count"], "reason": reason}
+        )

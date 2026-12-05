@@ -381,3 +381,280 @@ def test_unchanged_failures_stop_the_loop_even_after_an_applied_fix():
     pipe._resolve_failures()
 
     assert fk.calls == 1
+
+
+from amplify_excel_migrator.agent.pipeline import field_for_failure_column, workbook_column_for
+from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolution
+
+MISSING_FIELDS = [
+    {"name": "code", "type": "String", "is_required": True, "is_id": False},
+    {"name": "count", "type": "Int", "is_required": True, "is_id": False},
+    {"name": "groupId", "type": "ID", "is_required": True, "is_id": True, "related_model": "Group"},
+]
+
+
+def _missing_schema_provider(model=None):
+    return {"fields": MISSING_FIELDS}
+
+
+def _missing_failure(column):
+    fe = FieldError(column=column, value=None, kind="missing_required", message=f"Required field '{column}' is missing")
+    return RecordFailure(primary_field="code", primary_field_value="a", error="e", original_row={}, field_errors=[fe])
+
+
+class FakeMissingRequiredResolver:
+    def __init__(self, by_field):
+        self._by_field = by_field
+        self.calls = []
+
+    def resolve(self, sheet_name, field, samples):
+        self.calls.append((sheet_name, field, samples))
+        return self._by_field.get(field["name"])
+
+
+class AnsweringHandler:
+    def __init__(self, answers=(), approve=lambda mapping: True):
+        self._answers = list(answers)
+        self._approve = approve
+        self.seen_value_mapping_proposals = []
+        self.seen_questions = []
+
+    def review_value_mappings(self, proposal):
+        self.seen_value_mapping_proposals.append(proposal)
+        return ApprovalResult(
+            approved_ids=[m.id for m in proposal.mappings if self._approve(m)],
+            rejected_ids=[m.id for m in proposal.mappings if not self._approve(m)],
+        )
+
+    def answer(self, question):
+        self.seen_questions.append(question)
+        return self._answers.pop(0)
+
+    def review_upload(self, ready):
+        return set(ready)
+
+
+def _missing_pipeline(wb, orch, approval, resolver, events=None, fk_resolver=None):
+    pipe = PreparationPipeline(
+        provider=None,
+        orchestrator=orch,
+        workbook=wb,
+        approval_handler=approval,
+        schema_provider=_missing_schema_provider,
+        event_sink=events.append if events is not None else (lambda e: None),
+        header_resolver=None,
+        fk_resolver=fk_resolver,
+        missing_required_resolver=resolver,
+    )
+    pipe._needs_create, pipe._needs_human, pipe._needs_value = [], [], []
+    return pipe
+
+
+def test_field_for_failure_column_maps_id_stripped_name_to_fk_field():
+    assert field_for_failure_column("group", MISSING_FIELDS)["name"] == "groupId"
+    assert field_for_failure_column("groupId", MISSING_FIELDS)["name"] == "groupId"
+    assert field_for_failure_column("count", MISSING_FIELDS)["name"] == "count"
+
+
+def test_field_for_failure_column_needs_is_id_for_the_id_suffix_match():
+    fields = [{"name": "codeId", "type": "String", "is_required": True, "is_id": False}]
+    assert field_for_failure_column("code", fields) is None
+    assert field_for_failure_column("nothing", MISSING_FIELDS) is None
+
+
+def test_workbook_column_for_matches_camel_cased_header():
+    df = pd.DataFrame({"Code": ["a"], "Count": [1]})
+    assert workbook_column_for(df, "count") == "Count"
+    assert workbook_column_for(df, "group") is None
+
+
+def test_default_fills_blank_cells_of_existing_column():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"], "Count": [3, None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")]), _plan("Observation", [])])
+    approval = AnsweringHandler()
+    resolver = FakeMissingRequiredResolver(
+        {"count": MissingRequiredResolution("default", 1, 0.8, "a sighting counts at least one")}
+    )
+
+    _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
+
+    assert wb.sheets()["Observation"]["Count"].tolist() == [3, 1]
+    (proposal,) = approval.seen_value_mapping_proposals
+    assert [(m.column, m.from_value, m.to_value) for m in proposal.mappings] == [("Count", None, 1)]
+    assert approval.seen_questions == []
+
+
+def test_resolver_sees_the_schema_field_and_sample_rows_without_blanks():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")]), _plan("Observation", [])])
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1, 0.8, "x")})
+
+    _missing_pipeline(wb, orch, AnsweringHandler(), resolver)._resolve_failures()
+
+    ((sheet_name, schema_field, samples),) = resolver.calls
+    assert sheet_name == "Observation"
+    assert schema_field == {"name": "count", "type": "Int", "required": True, "is_id": False}
+    assert samples == [{"code": "a"}]
+
+
+def test_fk_without_column_asks_human_and_adds_the_column():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
+    approval = AnsweringHandler(answers=[" Sharks "])
+    resolver = FakeMissingRequiredResolver(
+        {"groupId": MissingRequiredResolution("ask_human", None, 0.9, "no data to infer a group from")}
+    )
+
+    _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
+
+    assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
+    (question,) = approval.seen_questions
+    assert "required field 'groupId'" in question
+    assert "Group" in question and "no data to infer a group from" in question
+    assert approval.seen_value_mapping_proposals == []  # the human's own answer needs no second approval
+
+
+def test_human_answer_fills_blanks_in_existing_column():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"], "Group": ["Rays", None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
+    approval = AnsweringHandler(answers=["Sharks"])
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "x")})
+
+    _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
+
+    assert wb.sheets()["Observation"]["Group"].tolist() == ["Rays", "Sharks"]
+
+
+def test_rejected_default_is_recorded_and_not_applied():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")])])
+    approval = AnsweringHandler(approve=lambda mapping: False)
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 0, 0.4, "guess")})
+    pipe = _missing_pipeline(wb, orch, approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert pd.isna(wb.sheets()["Observation"]["Count"].iloc[0])
+    assert pipe._needs_value == [{"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected"}]
+
+
+def test_resolver_without_output_is_recorded():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")])])
+    approval = AnsweringHandler()
+    pipe = _missing_pipeline(wb, orch, approval, FakeMissingRequiredResolver({}))
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_value == [
+        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "resolver produced no output"}
+    ]
+    assert approval.seen_questions == [] and approval.seen_value_mapping_proposals == []
+
+
+def test_blank_human_answer_is_recorded_not_filled():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")])])
+    approval = AnsweringHandler(answers=["   "])
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "x")})
+    pipe = _missing_pipeline(wb, orch, approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert "group" not in wb.sheets()["Observation"].columns
+    assert pipe._needs_value == [{"sheet": "Observation", "column": "group", "rows": 1, "reason": "no answer given"}]
+
+
+def test_unknown_field_is_recorded_without_calling_the_resolver():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("mystery")])])
+    resolver = FakeMissingRequiredResolver({})
+    pipe = _missing_pipeline(wb, orch, AnsweringHandler(), resolver)
+
+    pipe._resolve_failures()
+
+    assert resolver.calls == []
+    assert pipe._needs_value == [
+        {"sheet": "Observation", "column": "mystery", "rows": 1, "reason": "no schema field matches this column"}
+    ]
+
+
+def test_missing_required_resolution_and_human_answer_events_are_emitted():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "why")})
+    events = []
+
+    _missing_pipeline(wb, orch, AnsweringHandler(answers=["Sharks"]), resolver, events)._resolve_failures()
+
+    (resolution,) = [e.payload for e in events if e.kind == "missing_required_resolution"]
+    assert resolution == {
+        "sheet": "Observation",
+        "column": "group",
+        "field": "groupId",
+        "action": "ask_human",
+        "value": None,
+        "rationale": "why",
+    }
+    (answer,) = [e.payload for e in events if e.kind == "human_answer"]
+    assert answer["column"] == "group" and answer["answer"] == "Sharks"
+    assert "required field 'groupId'" in answer["question"]
+
+
+def test_missing_field_is_attempted_once_across_rounds():
+    # Round 1 rejects the count default but maps an FK, so the loop runs again. The count failure is
+    # still there; asking the resolver again would only repeat the rejected proposal.
+    wb = WorkbookEditor(
+        {"Observation": pd.DataFrame({"code": ["a", "b"], "Count": [None, 1], "reporterId": ["x", "Drorr"]})}
+    )
+    candidates = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
+    orch = FakeOrchestrator(
+        [
+            _plan("Observation", [_missing_failure("count"), _fk_failure("reporter", "Drorr", candidates)]),
+            _plan("Observation", [_missing_failure("count")]),
+        ]
+    )
+    approval = AnsweringHandler(approve=lambda mapping: mapping.from_value is not None)
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 0, 0.4, "guess")})
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")])
+    pipe = _missing_pipeline(wb, orch, approval, resolver, fk_resolver=fk)
+
+    pipe._resolve_failures()
+
+    assert len(resolver.calls) == 1
+    assert wb.sheets()["Observation"]["reporterId"].tolist() == ["x", "Dror Gilat"]
+    assert pipe._needs_value == [{"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected"}]
+
+
+def test_missing_required_is_left_alone_without_a_resolver():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")])])
+    pipe = _missing_pipeline(wb, orch, AnsweringHandler(), resolver=None)
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_value == []
+    assert pd.isna(wb.sheets()["Observation"]["Count"].iloc[0])
+
+
+def test_run_reports_needs_value_and_keeps_the_group_in_remaining():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "count": [None]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")])])
+    pipe = PreparationPipeline(
+        None,
+        orch,
+        wb,
+        AnsweringHandler(),
+        _missing_schema_provider,
+        lambda e: None,
+        FakeHeaderResolver([]),
+        FakeFkResolver([]),
+        missing_required_resolver=FakeMissingRequiredResolver({}),
+    )
+
+    report = pipe.run()
+
+    assert report.needs_value == [
+        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "resolver produced no output"}
+    ]
+    assert [(g["column"], g["kind"]) for g in report.remaining_groups] == [("count", "missing_required")]
