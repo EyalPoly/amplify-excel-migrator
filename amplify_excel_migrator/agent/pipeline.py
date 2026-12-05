@@ -242,7 +242,7 @@ class PreparationPipeline:
         return unresolved
 
     def _resolve_failures(self) -> None:
-        seen_unresolved: set = set()
+        attempted_fk: set = set()
         attempted_missing: set = set()
         prev_total: Optional[int] = None
         prev_picture: frozenset = frozenset()
@@ -276,7 +276,13 @@ class PreparationPipeline:
             progressed = False
             for sheet_name, group in actionable:
                 if group["kind"] == "fk_not_found":
-                    progressed |= self._resolve_fk(sheet_name, group, sheets, seen_unresolved)
+                    key = (sheet_name, group["column"], str(group["value"]))
+                    if key in attempted_fk:
+                        # An applied map removes the failure, so meeting the same key again means it was
+                        # rejected or left unresolved; asking again would only repeat the question.
+                        continue
+                    attempted_fk.add(key)
+                    progressed |= self._resolve_fk(sheet_name, group, sheets)
                 elif (sheet_name, group["column"]) not in attempted_missing:
                     # A fill that worked removes the failure, so meeting it again means the default was
                     # rejected or no value was given; asking again would only repeat the question.
@@ -290,7 +296,7 @@ class PreparationPipeline:
             return bool(group["closest_existing"])
         return group["kind"] == "missing_required" and self.missing_required_resolver is not None
 
-    def _resolve_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], seen_unresolved: set) -> bool:
+    def _resolve_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
         res = self.fk_resolver.resolve(sheet_name, group["column"], group["value"], group["closest_existing"])
         self.emit(
             AgentEvent(
@@ -309,11 +315,8 @@ class PreparationPipeline:
             return False
         if res.action == "map":
             return self._apply_fk_map(sheet_name, group, res, sheets)
-        key = (sheet_name, group["column"], str(group["value"]))
-        if key not in seen_unresolved:
-            seen_unresolved.add(key)
-            record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
-            (self._needs_create if res.action == "create" else self._needs_human).append(record)
+        record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
+        (self._needs_create if res.action == "create" else self._needs_human).append(record)
         return False
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
@@ -330,6 +333,7 @@ class PreparationPipeline:
             rationale=res.rationale,
         )
         if not self._approve_mapping(mapping, f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}"):
+            self._needs_human.append({"sheet": sheet_name, "column": group["column"], "value": group["value"]})
             return False
         self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
         return True
@@ -364,6 +368,11 @@ class PreparationPipeline:
                 },
             )
         )
+        if schema_field.get("is_id") and (res is None or res.action == "default"):
+            # A foreign key can only come from the human; a model that insists on a default (or says
+            # nothing) must not stop the question from being asked.
+            why = res.rationale if res else "it references another record"
+            return self._fill_from_human(sheet_name, group, schema_field, why, sheets)
         if res is None:
             self._record_needs_value(sheet_name, group, "resolver produced no output")
             return False

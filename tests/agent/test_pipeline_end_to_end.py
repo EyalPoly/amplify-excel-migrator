@@ -112,6 +112,11 @@ def test_required_fields_are_filled_chained_into_fk_resolution_and_uploaded():
 
     report = pipe.run()
 
+    uploader.upload_records.assert_called_once()
+    assert uploader.upload_records.call_args.args[0] == [
+        {"code": "a", "count": 3, "groupId": "g-1"},
+        {"code": "b", "count": 1, "groupId": "g-1"},
+    ]
     assert report.uploaded == 2
     assert report.final_clean is True
     assert report.needs_value == []

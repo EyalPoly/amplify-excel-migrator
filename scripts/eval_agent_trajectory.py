@@ -108,7 +108,8 @@ class DiscerningReviewer:
       member; otherwise approved when non-empty. Invalid enum values are rejected,
       which exercises the agent's re-propose loop.
     - upload: approves every ready sheet so the mock uploader runs.
-    - questions: answered from the scripted --answer values by the field quoted in the question; anything unscripted is declined.
+    - questions: answered from the `answers` argument by the field quoted in the question; anything unscripted
+      is declined. (The `--answer FIELD=VALUE` flag lives in scripts/eval_pipeline.py.)
     """
 
     def __init__(

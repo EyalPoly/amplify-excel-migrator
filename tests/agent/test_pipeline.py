@@ -658,3 +658,52 @@ def test_run_reports_needs_value_and_keeps_the_group_in_remaining():
         {"sheet": "Observation", "column": "count", "rows": 1, "reason": "resolver produced no output"}
     ]
     assert [(g["column"], g["kind"]) for g in report.remaining_groups] == [("count", "missing_required")]
+
+
+def test_rejected_fk_mapping_is_proposed_once_across_rounds():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None], "reporterId": ["Drorr"]})})
+    candidates = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
+    orch = FakeOrchestrator(
+        [
+            _plan("Observation", [_missing_failure("count"), _fk_failure("reporter", "Drorr", candidates)]),
+            _plan("Observation", [_fk_failure("reporter", "Drorr", candidates)]),
+        ]
+    )
+    approval = AnsweringHandler(approve=lambda mapping: mapping.from_value is None)
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1, 0.8, "x")})
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")] * 2)
+    pipe = _missing_pipeline(wb, orch, approval, resolver, fk_resolver=fk)
+
+    pipe._resolve_failures()
+
+    assert fk.calls == 1
+    fk_proposals = [p for p in approval.seen_value_mapping_proposals if p.mappings[0].from_value == "Drorr"]
+    assert len(fk_proposals) == 1
+    assert pipe._needs_human == [{"sheet": "Observation", "column": "reporter", "value": "Drorr"}]
+
+
+def test_default_for_a_required_fk_is_replaced_by_a_question():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
+    approval = AnsweringHandler(answers=["Sharks"])
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("default", "Sharks", 0.5, "x")})
+
+    pipe = _missing_pipeline(wb, orch, approval, resolver)
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert approval.seen_value_mapping_proposals == []
+    assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
+
+
+def test_no_resolver_output_for_a_required_fk_still_asks_the_human():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
+    approval = AnsweringHandler(answers=["Sharks"])
+
+    pipe = _missing_pipeline(wb, orch, approval, FakeMissingRequiredResolver({}))
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert pipe._needs_value == []
+    assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
