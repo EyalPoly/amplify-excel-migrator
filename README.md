@@ -176,10 +176,14 @@ nudges the agent to re-run `dry_run` and, if it still makes no progress, aborts.
 
 Alongside the conversational agent, `PreparationPipeline` runs the migration as a fixed
 sequence and calls the LLM only for the decisions no rule can make: mapping messy headers to
-schema fields, and resolving foreign-key values that match no existing record. Every proposal
-is human-approved; termination is bounded (no agentic loop). Unresolved items — new entities
-to create in Amplify, ambiguous FKs, and unmapped headers — are reported for a follow-up.
-Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`).
+schema fields, resolving foreign-key values that match no existing record, and filling required
+fields that have no data. For a required field, the model either proposes a safe default for you to
+approve, or — when no default is safe, and always for a foreign key — the pipeline asks you for the
+value. Every proposal is human-approved; termination is bounded (no agentic loop). Unresolved items —
+new entities to create in Amplify, ambiguous FKs, required fields still without a value, and
+unmapped headers — are reported for a follow-up.
+Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
+`--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 
 ### Quick Start
 
