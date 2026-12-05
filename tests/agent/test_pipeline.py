@@ -342,3 +342,42 @@ def test_resolve_loop_emits_fk_resolution_event():
     assert fk_events[0].payload["to_value"] == "Dror Gilat"
     assert fk_events[0].payload["column"] == "reporter"
     assert fk_events[0].payload["value"] == "Drorr"
+
+
+def test_same_row_count_with_changed_failures_keeps_resolving():
+    # Round 1's fix turns one failure into another on the same row: the count holds at 1 but the
+    # failure changed, so the FK resolver must get a turn at the new one.
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["Drorr", "Gilat D"], "count": [1, 1]})})
+    candidates = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
+    orch = FakeOrchestrator(
+        [
+            _plan("Observation", [_fk_failure("reporter", "Drorr", candidates)]),
+            _plan("Observation", [_fk_failure("reporter", "Gilat D", candidates)]),
+            _plan("Observation", []),
+        ]
+    )
+    approval = ApprovingValueHandler()
+    fk = FakeFkResolver(
+        [FkResolution("map", "Dror Gilat", 0.7, "typo"), FkResolution("map", "Dror Gilat", 0.7, "word order")]
+    )
+    pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, lambda e: None, None, fk)
+    pipe._needs_create, pipe._needs_human = [], []
+
+    pipe._resolve_failures()
+
+    assert fk.calls == 2
+    assert wb.sheets()["Observation"]["reporterId"].tolist() == ["Dror Gilat", "Dror Gilat"]
+
+
+def test_unchanged_failures_stop_the_loop_even_after_an_applied_fix():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["Drorr"], "count": [1]})})
+    candidates = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
+    orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", candidates)])])
+    approval = ApprovingValueHandler()
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")])  # a 2nd call would IndexError
+    pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, lambda e: None, None, fk)
+    pipe._needs_create, pipe._needs_human = [], []
+
+    pipe._resolve_failures()
+
+    assert fk.calls == 1

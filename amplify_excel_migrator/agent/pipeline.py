@@ -201,24 +201,33 @@ class PreparationPipeline:
     def _resolve_failures(self) -> None:
         seen_unresolved: set = set()
         prev_total: Optional[int] = None
+        prev_picture: frozenset = frozenset()
         for _ in range(self.max_rounds):
             plan = self.orchestrator.build_plan()
             sheets = self.workbook.sheets()
             total = 0
+            failure_keys: List[Tuple[Any, ...]] = []
             actionable: List[Tuple[str, Dict[str, Any]]] = []
             for sheet in plan.sheets:
                 summary = summarize_failures(sheet.parsing_failures, self.max_failure_groups)
                 total += summary["total_failed_rows"]
                 for group in summary["groups"]:
+                    failure_keys.append(
+                        (sheet.sheet_name, group["column"], str(group["value"]), group["kind"], group["count"])
+                    )
                     if group["kind"] == "fk_not_found" and group["closest_existing"]:
                         actionable.append((sheet.sheet_name, group))
             self.emit(AgentEvent(kind="dry_run", payload={"total_failed_rows": total}))
 
             if total == 0:
                 return
-            if prev_total is not None and total >= prev_total:
+            # A fill can turn one failure into another on the same rows (a blank FK filled with a name that
+            # matches nothing becomes fk_not_found), so an equal row count is a stall only when the failures
+            # themselves are unchanged.
+            picture = frozenset(failure_keys)
+            if prev_total is not None and (total > prev_total or (total == prev_total and picture == prev_picture)):
                 return
-            prev_total = total
+            prev_total, prev_picture = total, picture
 
             progressed = False
             for sheet_name, group in actionable:
