@@ -1,0 +1,126 @@
+"""Wall-clock accounting for a pipeline run: nested stage spans plus one record per LLM call."""
+
+import math
+import time
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional
+
+SLOWEST_CALLS = 10
+
+
+class TimingRecorder:
+    def __init__(self, clock: Callable[[], float] = time.perf_counter):
+        self._clock = clock
+        self._origin = clock()
+        self._stack: List[str] = []
+        self.records: List[Dict[str, Any]] = []
+
+    def now(self) -> float:
+        return self._clock() - self._origin
+
+    def current_stage(self) -> str:
+        return "/".join(self._stack)
+
+    @contextmanager
+    def stage(self, name: str, kind: str = "local") -> Iterator[None]:
+        self._stack.append(name)
+        path = self.current_stage()
+        start = self.now()
+        try:
+            yield
+        finally:
+            duration = self.now() - start
+            self._stack.pop()
+            self.records.append(
+                {"type": "span", "stage": path, "name": name, "kind": kind, "start_s": start, "duration_s": duration}
+            )
+
+    def record_call(
+        self,
+        start_s: float,
+        duration_s: float,
+        prompt_tokens: Optional[int],
+        completion_tokens: Optional[int],
+        retry: bool,
+        tool_calls: int,
+    ) -> None:
+        self.records.append(
+            {
+                "type": "llm",
+                "stage": self.current_stage(),
+                "start_s": start_s,
+                "duration_s": duration_s,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "retry": retry,
+                "tool_calls": tool_calls,
+            }
+        )
+
+
+def _percentile(sorted_values: List[float], p: float) -> float:
+    if not sorted_values:
+        return 0.0
+    rank = max(1, math.ceil(p * len(sorted_values)))
+    return sorted_values[min(rank, len(sorted_values)) - 1]
+
+
+def _token_sum(calls: List[Dict[str, Any]], key: str) -> int:
+    return sum(c[key] for c in calls if c[key] is not None)
+
+
+def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
+    spans = [r for r in recorder.records if r["type"] == "span"]
+    calls = [r for r in recorder.records if r["type"] == "llm"]
+
+    by_stage: Dict[str, Dict[str, Any]] = {}
+    for span in spans:
+        entry = by_stage.setdefault(span["name"], {"count": 0, "total_s": 0.0})
+        entry["count"] += 1
+        entry["total_s"] += span["duration_s"]
+
+    durations = sorted(c["duration_s"] for c in calls)
+    llm_s = sum(durations)
+    # Nested spans (e.g. fk/approval) sit inside a top-level one already counted.
+    local_s = sum(s["duration_s"] for s in spans if "/" not in s["stage"] and s["kind"] == "local")
+
+    return {
+        "total_s": recorder.now(),
+        "by_stage": by_stage,
+        "llm_vs_local": {"llm_s": llm_s, "local_s": local_s},
+        "calls": {
+            "count": len(calls),
+            "mean_s": llm_s / len(calls) if calls else 0.0,
+            "p50_s": _percentile(durations, 0.5),
+            "p95_s": _percentile(durations, 0.95),
+            "max_s": durations[-1] if durations else 0.0,
+            "prompt_tokens": _token_sum(calls, "prompt_tokens"),
+            "completion_tokens": _token_sum(calls, "completion_tokens"),
+            "retries": sum(1 for c in calls if c["retry"]),
+            "slowest": sorted(calls, key=lambda c: c["duration_s"], reverse=True)[:SLOWEST_CALLS],
+        },
+        "records": recorder.records,
+    }
+
+
+def format_summary(summary: Dict[str, Any]) -> str:
+    total = summary["total_s"]
+    split = summary["llm_vs_local"]
+    calls = summary["calls"]
+    share = lambda s: f"{100 * s / total:.0f}%" if total else "n/a"
+
+    lines = [
+        f"Run time: {total:.1f}s  (LLM {split['llm_s']:.1f}s {share(split['llm_s'])}, "
+        f"local stages {split['local_s']:.1f}s {share(split['local_s'])})",
+        f"LLM calls: {calls['count']}  mean {calls['mean_s']:.2f}s  p50 {calls['p50_s']:.2f}s  "
+        f"p95 {calls['p95_s']:.2f}s  max {calls['max_s']:.2f}s  retries {calls['retries']}",
+        f"Tokens: prompt {calls['prompt_tokens']}  completion {calls['completion_tokens']}",
+        "Stages:",
+    ]
+    for name, entry in sorted(summary["by_stage"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
+        lines.append(f"  {name:<20} {entry['count']:>5}x  {entry['total_s']:>8.1f}s")
+    if calls["slowest"]:
+        lines.append("Slowest LLM calls:")
+        for c in calls["slowest"][:5]:
+            lines.append(f"  {c['duration_s']:>7.2f}s  stage={c['stage'] or '-'}  retry={c['retry']}")
+    return "\n".join(lines)
