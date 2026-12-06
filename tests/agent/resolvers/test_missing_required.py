@@ -5,6 +5,7 @@ from amplify_excel_migrator.agent.resolvers.missing_required import (
 )
 
 COUNT = {"name": "count", "type": "Int", "required": True, "is_id": False}
+NOTES = {"name": "notes", "type": "String", "required": True, "is_id": False}
 GROUP = {"name": "groupId", "type": "ID", "required": True, "is_id": True}
 SAMPLES = [{"Code": "a1", "Species": "Mobula mobular"}]
 
@@ -25,10 +26,10 @@ class SequenceProvider:
         return AssistantTurn(text="", tool_calls=calls)
 
 
-def test_default_for_scalar_returns_the_value():
-    provider = SequenceProvider([{"action": "default", "value": 1, "confidence": 0.8, "rationale": "at least one"}])
-    res = MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
-    assert res == MissingRequiredResolution(action="default", value=1, confidence=0.8, rationale="at least one")
+def test_default_for_string_scalar_returns_the_value():
+    provider = SequenceProvider([{"action": "default", "value": "n/a", "confidence": 0.8, "rationale": "no source"}])
+    res = MissingRequiredResolver(provider).resolve("Observation", NOTES, SAMPLES)
+    assert res == MissingRequiredResolution(action="default", value="n/a", confidence=0.8, rationale="no source")
 
 
 def test_default_on_fk_field_is_retried_then_none():
@@ -63,11 +64,11 @@ def test_default_without_a_value_is_retried():
     provider = SequenceProvider(
         [
             {"action": "default", "value": None, "confidence": 0.5, "rationale": "x"},
-            {"action": "default", "value": 0, "confidence": 0.5, "rationale": "none seen"},
+            {"action": "default", "value": "n/a", "confidence": 0.5, "rationale": "none seen"},
         ]
     )
-    res = MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
-    assert res.value == 0 and provider.calls == 2
+    res = MissingRequiredResolver(provider).resolve("Observation", NOTES, SAMPLES)
+    assert res.value == "n/a" and provider.calls == 2
 
 
 def test_echoed_input_without_an_action_is_retried():
@@ -98,4 +99,38 @@ def test_prompt_is_prose_naming_the_field_and_sample_values():
 def test_fk_prompt_says_the_field_cannot_be_defaulted():
     provider = SequenceProvider([{"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "x"}])
     MissingRequiredResolver(provider).resolve("Observation", GROUP, SAMPLES)
+    assert "cannot be defaulted" in provider.users[0]
+
+
+DATE = {"name": "date", "type": "AWSDateTime", "required": True, "is_id": False}
+FLAG = {"name": "verified", "type": "Boolean", "required": True, "is_id": False}
+
+
+def test_default_on_a_date_field_is_retried_then_none():
+    bad = {"action": "default", "value": "2015-06-19T00:00:00Z", "confidence": 0.6, "rationale": "common date"}
+    provider = SequenceProvider([bad, bad])
+    assert MissingRequiredResolver(provider).resolve("Observation", DATE, SAMPLES) is None
+    assert provider.calls == 2
+
+
+def test_default_on_a_numeric_field_can_be_corrected_to_ask_human():
+    provider = SequenceProvider(
+        [
+            {"action": "default", "value": 0, "confidence": 0.5, "rationale": "x"},
+            {"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "real count unknown"},
+        ]
+    )
+    res = MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
+    assert res.action == "ask_human"
+
+
+def test_default_on_a_boolean_field_is_still_allowed():
+    provider = SequenceProvider([{"action": "default", "value": False, "confidence": 0.7, "rationale": "x"}])
+    res = MissingRequiredResolver(provider).resolve("Observation", FLAG, SAMPLES)
+    assert res.action == "default" and res.value is False
+
+
+def test_prompt_for_a_measured_field_says_it_cannot_be_defaulted():
+    provider = SequenceProvider([{"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "x"}])
+    MissingRequiredResolver(provider).resolve("Observation", DATE, SAMPLES)
     assert "cannot be defaulted" in provider.users[0]
