@@ -1,0 +1,151 @@
+import pandas as pd
+
+from amplify_excel_migrator.agent.llm.base import AssistantTurn, ToolCall
+from amplify_excel_migrator.agent.resolvers.value import ValueResolution, ValueResolver
+
+
+class SequenceProvider:
+    """Returns one scripted tool call per generate(); None => no tool call. Records each user prompt."""
+
+    def __init__(self, args_list):
+        self._args_list = list(args_list)
+        self.calls = 0
+        self.users = []
+
+    def generate(self, system, messages, tools):
+        self.calls += 1
+        self.users.append(messages[0].content)
+        args = self._args_list.pop(0)
+        calls = [] if args is None else [ToolCall(id="1", name="submit_value_resolution", arguments=args)]
+        return AssistantTurn(text="", tool_calls=calls)
+
+
+def _f(name, type_, **kw):
+    return {
+        "name": name,
+        "type": type_,
+        "is_required": False,
+        "is_list": False,
+        "is_scalar": True,
+        "is_id": False,
+        "is_enum": False,
+        "is_custom_type": False,
+        "inline_enum_values": [],
+        "in_groups": False,
+        **kw,
+    }
+
+
+COND = _f(
+    "individualGroups.condition",
+    "IndividualGroupCondition",
+    is_enum=True,
+    is_scalar=False,
+    inline_enum_values=["ALIVE_AND_FREE", "FOUND_DEAD"],
+    in_groups=True,
+)
+TEMP = _f("temperature", "Float")
+DEPTH = _f("depth", "Float")
+WIDTH = _f("individualGroups.width", "Float", in_groups=True)
+DATE = _f("date", "AWSDate")
+COUNT = _f("count", "Int")
+
+
+def _map(v):
+    return {"action": "map", "to_value": v, "confidence": 0.8, "rationale": "r"}
+
+
+ASK = {"action": "ask_human", "to_value": None, "confidence": 0.9, "rationale": "unclear"}
+
+
+def _resolve(field, bad, answers):
+    provider = SequenceProvider(answers)
+    return ValueResolver(provider).resolve("Observation", field, bad, 3), provider
+
+
+def test_enum_map_to_an_allowed_value_is_returned():
+    res, _ = _resolve(COND, "Alive", [_map("ALIVE_AND_FREE")])
+    assert res == ValueResolution("map", "ALIVE_AND_FREE", 0.8, "r")
+
+
+def test_enum_map_outside_the_list_is_retried_then_none():
+    res, provider = _resolve(COND, "Alive", [_map("ALIVE"), _map("ALIVE")])
+    assert res is None and provider.calls == 2
+
+
+def test_in_groups_enum_map_checks_each_dash_part():
+    res, _ = _resolve(COND, "Alive-Dead", [_map("ALIVE_AND_FREE-FOUND_DEAD")])
+    assert res.action == "map"
+
+
+def test_number_reformatted_from_the_cell_is_accepted():
+    res, _ = _resolve(TEMP, "23-26°", [_map("23-26")])
+    assert res.to_value == "23-26"
+    res, _ = _resolve(DEPTH, ">700", [_map("700")])
+    assert res.to_value == "700"
+
+
+def test_number_not_in_the_cell_is_rejected():
+    res, _ = _resolve(DEPTH, "Shallow", [_map("5"), _map("5")])
+    assert res is None
+    res, _ = _resolve(TEMP, "23-26°", [_map("24.5"), _map("24.5")])
+    assert res is None
+
+
+def test_numbers_compare_by_value():
+    res, _ = _resolve(DATE, "19.6.2015", [_map("2015-06-19")])
+    assert res.to_value == "2015-06-19"
+
+
+def test_map_that_does_not_parse_is_rejected():
+    res, provider = _resolve(WIDTH, "25/40", [_map("25 to 40"), ASK])
+    assert res.action == "ask_human" and provider.calls == 2
+
+
+def test_map_equal_to_the_bad_value_is_rejected():
+    res, _ = _resolve(DEPTH, "5", [_map("5"), ASK])
+    assert res.action == "ask_human"
+
+
+def test_letters_in_a_number_cell_force_ask_human():
+    res, _ = _resolve(WIDTH, "1.2 מטר", [_map("1.2"), ASK])
+    assert res.action == "ask_human"
+    res, _ = _resolve(WIDTH, "3.10 m", [_map("3.10"), ASK])
+    assert res.action == "ask_human"
+
+
+def test_symbols_in_a_number_cell_still_allow_a_map():
+    res, _ = _resolve(WIDTH, "100+", [_map("100")])
+    assert res.action == "map"
+
+
+def test_ask_human_drops_any_value():
+    res, _ = _resolve(DEPTH, "Shallow", [{**ASK, "to_value": "maybe"}])
+    assert res.to_value is None
+
+
+def test_non_string_bad_value_is_rendered_as_text():
+    _, provider = _resolve(COUNT, pd.Timestamp("2020-04-03"), [ASK])
+    assert "2020-04-03" in provider.users[0]
+
+
+def test_non_string_bad_value_is_compared_as_text():
+    res, _ = _resolve(COUNT, pd.Timestamp("2020-04-03"), [_map("2020-04-03 00:00:00"), ASK])
+    assert res.action == "ask_human"
+
+
+def test_prompt_is_prose_and_lists_allowed_values():
+    _, provider = _resolve(COND, "Alive", [ASK])
+    prompt = provider.users[0]
+    assert '{"' not in prompt
+    assert "ALIVE_AND_FREE" in prompt and "Alive" in prompt and "3" in prompt
+
+
+def test_in_groups_prompt_explains_the_dash():
+    _, provider = _resolve(WIDTH, "25/40", [ASK])
+    assert "dash" in provider.users[0].lower()
+
+
+def test_no_tool_call_returns_none():
+    res, _ = _resolve(DEPTH, "Shallow", [None, None])
+    assert res is None

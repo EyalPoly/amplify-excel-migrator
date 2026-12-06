@@ -1,0 +1,139 @@
+"""Value resolver: decide what to do with one cell value the parser rejects.
+
+The model may only re-express what the cell already says, or hand the question to a human. Deterministic
+validators enforce that, because a small local model will otherwise invent a plausible number or date."""
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional
+
+from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
+from amplify_excel_migrator.agent.resolvers.base import structured_call
+from amplify_excel_migrator.schema import FieldParser
+
+_ACTIONS = {"map", "ask_human"}
+_NUMBER_TYPES = {"Int", "Integer", "Float"}
+_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+
+_SYSTEM = (
+    "A value in a spreadsheet cell cannot be imported as its field's type. Decide: 'map' if the cell already "
+    "says the right value and only its writing needs fixing (reformatting, fixing case or spelling, or "
+    "picking the allowed value it clearly means), setting to_value to the corrected value; otherwise "
+    "'ask_human' with to_value null. Never produce a number or a date that the cell does not contain: "
+    "a guess would be invented data, so answer 'ask_human' instead."
+)
+
+_TOOL = ToolSpec(
+    name="submit_value_resolution",
+    description="Map one bad cell value to a valid one, or ask a human.",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "action": {"type": "string", "enum": ["map", "ask_human"]},
+            "to_value": {"type": ["string", "null"], "description": "On 'map', the corrected value; else null."},
+            "confidence": {"type": "number"},
+            "rationale": {"type": "string"},
+        },
+        "required": ["action", "to_value", "confidence", "rationale"],
+        "additionalProperties": False,
+    },
+)
+
+
+@dataclass
+class ValueResolution:
+    action: str
+    to_value: Optional[str]
+    confidence: float
+    rationale: str
+
+
+def _numbers(text: str) -> set:
+    return {float(n) for n in _NUMBER.findall(text)}
+
+
+def _numbers_in_cell(text: str) -> set:
+    found = _numbers(text)
+    # "19.6.2015" is a date, whose parts are the integers between the dots
+    if re.search(r"\d\.\d+\.\d", text):
+        found |= {float(n) for n in re.findall(r"\d+", text)}
+    return found
+
+
+def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, expected: str) -> str:
+    lines = [
+        f'Sheet: "{sheet_name}"',
+        f'Field: "{field["name"]}", expected {expected}',
+        f"The cell value '{bad_text}' cannot be imported ({rows} row(s) have it).",
+    ]
+    if field.get("in_groups"):
+        lines.append(
+            "A dash in this cell separates groups: '25-40' means one group of 25 and one group of 40, "
+            "and each part must be valid on its own."
+        )
+    lines.append(
+        "Map it only if the cell already says the value. Never produce a number or date the cell does not "
+        "contain; if you cannot tell, answer ask_human."
+    )
+    lines.append(
+        "Call submit_value_resolution with action = map or ask_human, to_value = the corrected value "
+        "(or null), a confidence between 0 and 1, and a short rationale."
+    )
+    return "\n".join(lines)
+
+
+class ValueResolver:
+    def __init__(self, provider: LLMProvider, field_parser: Optional[FieldParser] = None):
+        self._provider = provider
+        self._parser = field_parser or FieldParser()
+
+    def resolve(self, sheet_name: str, field: Dict[str, Any], bad_value: Any, rows: int) -> Optional[ValueResolution]:
+        bad_text = str(bad_value)
+        expected = FieldParser.expected_format(field)
+        in_groups = bool(field.get("in_groups"))
+
+        def validate(args: Dict[str, Any]) -> Optional[str]:
+            if args.get("action") not in _ACTIONS:
+                return "action must be one of map, ask_human."
+            if args["action"] == "ask_human":
+                return None
+            to_value = args.get("to_value")
+            if not isinstance(to_value, str) or not to_value.strip():
+                return "On 'map', to_value must be the corrected value. If you cannot give one, answer 'ask_human'."
+            if to_value == bad_text:
+                return "to_value is the same as the cell value. Give a corrected value, or answer 'ask_human'."
+            return self._check_value(field, bad_text, to_value, expected, in_groups)
+
+        args = structured_call(
+            self._provider, _SYSTEM, _prompt(sheet_name, field, bad_text, rows, expected), _TOOL, validate=validate
+        )
+        if args is None:
+            return None
+        action = args["action"]
+        return ValueResolution(
+            action=action,
+            to_value=args.get("to_value") if action == "map" else None,
+            confidence=float(args.get("confidence", 0.0)),
+            rationale=str(args.get("rationale", "")),
+        )
+
+    def _check_value(
+        self, field: Dict[str, Any], bad_text: str, to_value: str, expected: str, in_groups: bool
+    ) -> Optional[str]:
+        allowed: List[str] = field.get("inline_enum_values") or []
+        if field.get("is_enum") and allowed:
+            parts = [p.strip() for p in to_value.split("-")] if in_groups else [to_value]
+            if any(part not in allowed for part in parts):
+                return f"to_value must be exactly one of: {', '.join(allowed)}. If none fits, answer 'ask_human'."
+            return None
+
+        if not self._parser.value_fits(field, to_value, in_groups=in_groups):
+            return f"'{to_value}' is not a valid {expected}. Give a valid value from the cell, or answer 'ask_human'."
+        if not _numbers(to_value) <= _numbers_in_cell(bad_text):
+            return "to_value contains a number that is not in the cell. Never invent numbers; answer 'ask_human'."
+        if field.get("type") in _NUMBER_TYPES and any(ch.isalpha() for ch in bad_text):
+            return (
+                "The cell has a word or unit, so only a human can confirm the number it stands for. "
+                "Answer 'ask_human'."
+            )
+        return None
