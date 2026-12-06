@@ -12,6 +12,7 @@ Example:
 import argparse
 import json
 import logging
+import time
 from getpass import getpass
 from typing import Any, Dict, List
 
@@ -40,6 +41,19 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     load_ground_truth,
     parse_answers,
 )
+
+
+class _TimedPacedProvider(_PacedProvider):
+    """Records the pacing sleep as its own span so it is reported as pacing, not as local work."""
+
+    def __init__(self, inner: Any, delay: float, recorder: TimingRecorder):
+        super().__init__(inner, delay)
+        self._recorder = recorder
+
+    def generate(self, system, messages, tools):
+        with self._recorder.stage("pace", kind="pacing"):
+            time.sleep(self._delay)
+        return self._inner.generate(system, messages, tools)
 
 
 def stamp_event(event: AgentEvent, recorder: TimingRecorder) -> Dict[str, Any]:
@@ -142,7 +156,7 @@ def main() -> None:
     provider: Any = TimedProvider(build_provider(args), recorder)
     if args.turn_delay > 0:
         # Outside the timed call so the pacing sleep is not counted as model latency.
-        provider = _PacedProvider(provider, args.turn_delay)
+        provider = _TimedPacedProvider(provider, args.turn_delay, recorder)
 
     events: List[Dict[str, Any]] = []
     reviewer = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)

@@ -114,19 +114,29 @@ def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
 
     by_stage: Dict[str, Dict[str, Any]] = {}
     for span in spans:
-        entry = by_stage.setdefault(span["name"], {"count": 0, "total_s": 0.0})
+        entry = by_stage.setdefault(span["name"], {"count": 0, "total_s": 0.0, "llm_s": 0.0})
         entry["count"] += 1
         entry["total_s"] += span["duration_s"]
+    for call in calls:
+        stage_name = call["stage"].rsplit("/", 1)[-1]
+        if stage_name in by_stage:
+            by_stage[stage_name]["llm_s"] += call["duration_s"]
 
     durations = sorted(c["duration_s"] for c in calls)
     llm_s = sum(durations)
-    # Nested spans (e.g. fk/approval) sit inside a top-level one already counted.
-    local_s = sum(s["duration_s"] for s in spans if "/" not in s["stage"] and s["kind"] == "local")
+    pacing_s = sum(s["duration_s"] for s in spans if s["kind"] == "pacing")
+    # LLM calls and pacing sleeps run inside the top-level spans, so they are taken out to leave local work.
+    # Nested spans (e.g. fk/approval) are already inside a top-level span and must not be added again.
+    top_level_s = sum(s["duration_s"] for s in spans if "/" not in s["stage"])
+    llm_in_spans_s = sum(c["duration_s"] for c in calls if c["stage"])
+    local_s = max(0.0, top_level_s - llm_in_spans_s - pacing_s)
+    total_s = recorder.now()
+    other_s = max(0.0, total_s - llm_s - pacing_s - local_s)
 
     return {
-        "total_s": recorder.now(),
+        "total_s": total_s,
         "by_stage": by_stage,
-        "llm_vs_local": {"llm_s": llm_s, "local_s": local_s},
+        "llm_vs_local": {"llm_s": llm_s, "local_s": local_s, "pacing_s": pacing_s, "other_s": other_s},
         "calls": {
             "count": len(calls),
             "mean_s": llm_s / len(calls) if calls else 0.0,
@@ -150,14 +160,16 @@ def format_summary(summary: Dict[str, Any]) -> str:
 
     lines = [
         f"Run time: {total:.1f}s  (LLM {split['llm_s']:.1f}s {share(split['llm_s'])}, "
-        f"local stages {split['local_s']:.1f}s {share(split['local_s'])})",
+        f"local {split['local_s']:.1f}s {share(split['local_s'])}, "
+        f"pacing {split['pacing_s']:.1f}s {share(split['pacing_s'])}, "
+        f"other {split['other_s']:.1f}s {share(split['other_s'])})",
         f"LLM calls: {calls['count']}  mean {calls['mean_s']:.2f}s  p50 {calls['p50_s']:.2f}s  "
         f"p95 {calls['p95_s']:.2f}s  max {calls['max_s']:.2f}s  retries {calls['retries']}",
         f"Tokens: prompt {calls['prompt_tokens']}  completion {calls['completion_tokens']}",
-        "Stages:",
+        "Stages (inclusive of nested stages and the LLM time inside them):",
     ]
     for name, entry in sorted(summary["by_stage"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
-        lines.append(f"  {name:<20} {entry['count']:>5}x  {entry['total_s']:>8.1f}s")
+        lines.append(f"  {name:<20} {entry['count']:>5}x  {entry['total_s']:>8.1f}s  (LLM {entry['llm_s']:.1f}s)")
     if calls["slowest"]:
         lines.append("Slowest LLM calls:")
         for c in calls["slowest"][:5]:

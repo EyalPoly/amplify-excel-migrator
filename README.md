@@ -186,8 +186,8 @@ Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_tr
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
-to the output JSON under `timing`: total wall-clock, LLM time versus local stages (`build_plan` dry-runs,
-approvals, upload), per-stage totals (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
+to the output JSON under `timing`: total wall-clock split into LLM time, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
+and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
 `final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts and retries.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
 

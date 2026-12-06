@@ -91,7 +91,7 @@ def test_summarize_aggregates():
     assert calls["prompt_tokens"] == 30
     assert summary["by_stage"]["build_plan"]["count"] == 2
     assert calls["slowest"][0]["duration_s"] == 3.0
-    assert summary["llm_vs_local"] == {"llm_s": 6.0, "local_s": 1.0}
+    assert summary["llm_vs_local"] == {"llm_s": 6.0, "local_s": 1.0, "pacing_s": 0.0, "other_s": 0.0}
     assert summary["total_s"] == 7.0
 
 
@@ -201,3 +201,28 @@ def test_stage_label_from_enclosing_span():
     with rec.stage("missing_required"):
         TimedProvider(FakeInner(clock), rec).generate("s", [UserMessage(content="x")], [])
     assert _llm_records(rec)[0]["stage"] == "missing_required"
+
+
+def test_local_time_excludes_llm_and_pacing_inside_spans():
+    rec, clock = _recorder()
+    with rec.stage("fk"):
+        clock.advance(2.0)  # local work
+        with rec.stage("pace", kind="pacing"):
+            clock.advance(3.0)
+        _call(rec, clock, 4.0)
+    clock.advance(1.0)  # outside any span
+    summary = summarize(rec)
+    assert summary["llm_vs_local"] == {"llm_s": 4.0, "local_s": 2.0, "pacing_s": 3.0, "other_s": 1.0}
+    parts = summary["llm_vs_local"]
+    assert sum(parts.values()) == pytest.approx(summary["total_s"])
+
+
+def test_by_stage_reports_llm_time_per_stage():
+    rec, clock = _recorder()
+    with rec.stage("fk"):
+        _call(rec, clock, 4.0)
+        with rec.stage("approval"):
+            _call(rec, clock, 1.0)
+    by_stage = summarize(rec)["by_stage"]
+    assert by_stage["fk"]["llm_s"] == 4.0
+    assert by_stage["approval"]["llm_s"] == 1.0
