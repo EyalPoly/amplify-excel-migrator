@@ -990,3 +990,124 @@ def test_value_resolution_event_is_emitted():
 
     (event,) = [e.payload for e in events if e.kind == "value_resolution"]
     assert event["action"] == "map" and event["to_value"] == "23-26"
+
+
+from amplify_excel_migrator.agent.pipeline import mismatched_columns
+from amplify_excel_migrator.schema import FieldParser
+
+import pytest
+
+
+class RecordingHeaderResolver:
+    def __init__(self, mappings):
+        self._mappings, self.calls = mappings, []
+
+    def resolve(self, sheet_name, unmatched, candidate_fields, samples):
+        self.calls.append((list(unmatched), [f["name"] for f in candidate_fields]))
+        return self._mappings
+
+
+IG_PARENT = _vf("individualGroups", "IndividualGroup", is_custom_type=True, is_list=True, is_scalar=False)
+TIME_FIELDS = [
+    _vf("time", "AWSTime"),
+    _vf(
+        "timeSpecifier",
+        "ObservationTimeSpecifier",
+        is_enum=True,
+        is_scalar=False,
+        inline_enum_values=["LIGHT", "MORNING", "NIGHT"],
+    ),
+    _vf("reporterId", "ID", is_id=True),
+]
+
+
+def _header_pipeline(wb, approval, resolver, fields_by_model):
+    return PreparationPipeline(
+        provider=None,
+        orchestrator=None,
+        workbook=wb,
+        approval_handler=approval,
+        schema_provider=lambda model=None: {"fields": fields_by_model[model]},
+        event_sink=lambda e: None,
+        header_resolver=resolver,
+        fk_resolver=None,
+    )
+
+
+def _time_pipeline(df, mappings):
+    wb = WorkbookEditor({"Observation": df})
+    approval, resolver = ApprovingHandler(), RecordingHeaderResolver(mappings)
+    return _header_pipeline(wb, approval, resolver, {"Observation": TIME_FIELDS}), wb, approval, resolver
+
+
+def test_sub_field_columns_count_as_matched():
+    unmatched, uncovered = unmatched_headers(
+        ["Stage", "Width", "Mystery"], [IG_PARENT], {"individualGroups": ["stage", "width"]}
+    )
+    assert unmatched == ["Mystery"]
+    assert uncovered == []
+
+
+def test_dotted_sub_field_column_counts_as_matched():
+    unmatched, _ = unmatched_headers(["individualGroups.width"], [IG_PARENT], {"individualGroups": ["stage", "width"]})
+    assert unmatched == []
+
+
+def test_custom_type_field_is_never_a_rename_target():
+    _, uncovered = unmatched_headers(["Mystery"], [IG_PARENT, _vf("notes", "String")])
+    assert uncovered == ["notes"]
+
+
+def test_name_match_with_daypart_values_is_offered_for_renaming():
+    df = pd.DataFrame({"Time": ["Light", "Morning", "Night"]})
+    pipe, wb, approval, resolver = _time_pipeline(df, [HeaderMapping("Time", "timeSpecifier", 0.9, "dayparts")])
+
+    pipe._reconcile_headers()
+
+    assert "Time" in resolver.calls[0][0]
+    assert "timeSpecifier" in resolver.calls[0][1] and "time" in resolver.calls[0][1]
+    assert "timeSpecifier" in wb.sheets()["Observation"].columns
+
+
+def test_clean_name_match_is_not_offered():
+    pipe, _, _, resolver = _time_pipeline(pd.DataFrame({"Time": ["14:30", "09:00"]}), [])
+
+    pipe._reconcile_headers()
+
+    assert resolver.calls == []
+
+
+def test_fk_name_match_is_never_content_checked():
+    pipe, _, _, resolver = _time_pipeline(pd.DataFrame({"Reporter": ["Dror Gilat"]}), [])
+
+    pipe._reconcile_headers()
+
+    assert all("Reporter" not in unmatched for unmatched, _ in resolver.calls)
+
+
+def test_all_empty_name_matched_column_is_not_flagged():
+    assert mismatched_columns(pd.DataFrame({"Time": [None, None]}), TIME_FIELDS, FieldParser()) == {}
+
+
+@pytest.mark.parametrize("target", ["time", None])
+def test_mismatched_column_mapped_back_or_to_nothing_is_kept(target):
+    df = pd.DataFrame({"Time": ["Light", "Morning", "Night"]})
+    pipe, wb, approval, _ = _time_pipeline(df, [HeaderMapping("Time", target, 0.5, "keep")])
+
+    unresolved = pipe._reconcile_headers()
+
+    assert approval.seen_rename_proposals == []
+    assert "Time" in wb.sheets()["Observation"].columns
+    assert unresolved == []
+
+
+def test_reconcile_asks_the_schema_for_custom_type_sub_fields():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Stage": ["Adult"]})})
+    resolver = RecordingHeaderResolver([])
+    stage = _vf("stage", "IndividualGroupStage", is_enum=True)
+    pipe = _header_pipeline(wb, ApprovingHandler(), resolver, {"Observation": [IG_PARENT], "IndividualGroup": [stage]})
+
+    unresolved = pipe._reconcile_headers()
+
+    assert resolver.calls == []
+    assert unresolved == []

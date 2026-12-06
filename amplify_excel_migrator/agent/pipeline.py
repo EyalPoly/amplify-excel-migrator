@@ -34,17 +34,24 @@ def fk_workbook_column(df: Any, group_column: str, bad_value: Any) -> Optional[s
     return None
 
 
-def unmatched_headers(columns: List[str], fields: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
+def unmatched_headers(
+    columns: List[str], fields: List[Dict[str, Any]], sub_fields: Optional[Dict[str, List[str]]] = None
+) -> Tuple[List[str], List[str]]:
     """Split columns into those the transformer already matches to a schema field and those it does not.
 
     The transformer matches a column when its camelCase form equals a field name, OR (for is_id
     foreign-key fields like 'reporterId') when the camelCase form equals the field name minus 'Id' —
-    so a 'Reporter' column resolves 'reporterId' with no rename. `uncovered` returns the field names
-    left unmatched, offered to the resolver as rename targets."""
+    so a 'Reporter' column resolves 'reporterId' with no rename. A column that is a sub-field of a
+    custom-type field ('Stage', or 'individualGroups.stage') is matched too, because the transformer builds
+    the custom type from such columns. `uncovered` returns the field names left unmatched, offered to the
+    resolver as rename targets; a custom-type field is never one, since renaming onto it makes every row
+    fail with "can't be imported as one cell"."""
     field_names = {f["name"] for f in fields}
     id_field_by_stripped = {
         f["name"][:-2]: f["name"] for f in fields if f.get("is_id") and f["name"].endswith("Id") and len(f["name"]) > 2
     }
+    sub_field_names = {name for names in (sub_fields or {}).values() for name in names}
+    dotted_columns = {f"{parent}.{name}" for parent, names in (sub_fields or {}).items() for name in names}
 
     covered_field_names: set = set()
     unmatched: List[str] = []
@@ -54,10 +61,33 @@ def unmatched_headers(columns: List[str], fields: List[Dict[str, Any]]) -> Tuple
             covered_field_names.add(camel)
         elif camel in id_field_by_stripped:
             covered_field_names.add(id_field_by_stripped[camel])
+        elif camel in sub_field_names or col in dotted_columns:
+            continue
         else:
             unmatched.append(col)
-    uncovered = [f["name"] for f in fields if f["name"] not in covered_field_names]
+    uncovered = [f["name"] for f in fields if f["name"] not in covered_field_names and not f.get("is_custom_type")]
     return unmatched, uncovered
+
+
+def mismatched_columns(
+    df: Any, fields: List[Dict[str, Any]], field_parser: FieldParser, sample_size: int = 20
+) -> Dict[str, str]:
+    """Columns that match a field by name but whose values mostly don't fit it ('Time' holding 'Light').
+
+    Foreign keys are skipped: their cells are names, which can't be judged against an id."""
+    field_by_name = {f["name"]: f for f in fields if not f.get("is_id") and not f.get("is_custom_type")}
+    mismatched: Dict[str, str] = {}
+    for col in df.columns:
+        matched = field_by_name.get(DataTransformer.to_camel_case(str(col)))
+        if matched is None:
+            continue
+        values = [v for v in df[col].dropna().unique().tolist() if str(v).strip()][:sample_size]
+        if not values:
+            continue
+        failing = sum(1 for v in values if not field_parser.value_fits(matched, v))
+        if failing * 2 > len(values):
+            mismatched[str(col)] = matched["name"]
+    return mismatched
 
 
 def field_for_failure_column(column: str, fields: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -173,6 +203,7 @@ class PreparationPipeline:
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
+        self._field_parser = FieldParser()
 
     def run(self) -> PipelineReport:
         self._needs_create = []
@@ -219,7 +250,14 @@ class PreparationPipeline:
         unresolved: List[Dict[str, Any]] = []
         for sheet_name, df in self.workbook.sheets().items():
             fields = self._fields_for(sheet_name)
-            headers, uncovered = unmatched_headers(list(df.columns), fields)
+            sub_fields = {
+                f["name"]: [sf["name"] for sf in self._fields_for(f["type"])] for f in fields if f.get("is_custom_type")
+            }
+            headers, uncovered = unmatched_headers(list(df.columns), fields, sub_fields)
+            mismatched = mismatched_columns(df, fields, self._field_parser)
+            for column, matched_field in mismatched.items():
+                headers.append(column)
+                uncovered.append(matched_field)
             if not headers:
                 continue
             candidate_fields = [
@@ -239,10 +277,14 @@ class PreparationPipeline:
             # Only an uncovered field is a legal target: a covered one is already fed by some column
             # (possibly via Id-stripping, e.g. 'Reporter' -> reporterId), so renaming onto it would
             # leave two columns writing the same field.
-            rename_targets = set(uncovered)
+            # A mismatched column's own field is no target for another column: that column would still
+            # be feeding it.
+            rename_targets = set(uncovered) - set(mismatched.values())
             seen_targets: set = set()
             valid: List[ColumnRename] = []
             for m in mappings:
+                if m.header in mismatched and m.field in (None, mismatched[m.header]):
+                    continue
                 if m.field is None or m.field not in rename_targets or m.field in seen_targets:
                     unresolved.append({"sheet": sheet_name, "header": m.header, "samples": samples.get(m.header, [])})
                     continue
