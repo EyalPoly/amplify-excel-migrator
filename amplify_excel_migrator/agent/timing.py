@@ -3,7 +3,9 @@
 import math
 import time
 from contextlib import contextmanager
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+from amplify_excel_migrator.agent.llm.base import AssistantTurn, LLMProvider, Message, ToolSpec
 
 SLOWEST_CALLS = 10
 
@@ -56,6 +58,43 @@ class TimingRecorder:
                 "tool_calls": tool_calls,
             }
         )
+
+
+def _usage_tokens(raw: Any) -> Tuple[Optional[int], Optional[int]]:
+    usage = getattr(raw, "usage", None)
+    if usage is None:
+        return None, None
+    prompt = getattr(usage, "prompt_tokens", None)
+    completion = getattr(usage, "completion_tokens", None)
+    if prompt is None:
+        prompt = getattr(usage, "input_tokens", None)
+    if completion is None:
+        completion = getattr(usage, "output_tokens", None)
+    return prompt, completion
+
+
+class TimedProvider(LLMProvider):
+    def __init__(self, inner: LLMProvider, recorder: TimingRecorder):
+        self._inner = inner
+        self._recorder = recorder
+
+    def generate(self, system: str, messages: List[Message], tools: List[ToolSpec]) -> AssistantTurn:
+        start = self._recorder.now()
+        turn: Optional[AssistantTurn] = None
+        try:
+            turn = self._inner.generate(system, messages, tools)
+            return turn
+        finally:
+            prompt, completion = _usage_tokens(turn.raw) if turn else (None, None)
+            self._recorder.record_call(
+                start_s=start,
+                duration_s=self._recorder.now() - start,
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                # structured_call resends the earlier exchange when it retries, so history means a retry.
+                retry=len(messages) > 1,
+                tool_calls=len(turn.tool_calls) if turn else 0,
+            )
 
 
 def _percentile(sorted_values: List[float], p: float) -> float:

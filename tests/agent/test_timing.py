@@ -1,6 +1,15 @@
+from types import SimpleNamespace
+
 import pytest
 
-from amplify_excel_migrator.agent.timing import TimingRecorder, format_summary, summarize
+from amplify_excel_migrator.agent.llm.base import (
+    AssistantMessage,
+    AssistantTurn,
+    LLMProvider,
+    ToolCall,
+    UserMessage,
+)
+from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
 
 
 class FakeClock:
@@ -120,3 +129,75 @@ def test_llm_vs_local_ignores_nested_spans():
             clock.advance(1.0)
         clock.advance(1.0)
     assert summarize(rec)["llm_vs_local"]["local_s"] == 2.0
+
+
+class FakeInner(LLMProvider):
+    def __init__(self, clock=None, raw=None, error=None, elapsed=1.0, tool_calls=None):
+        self._clock, self._raw, self._error, self._elapsed = clock, raw, error, elapsed
+        self._tool_calls = tool_calls or []
+
+    def generate(self, system, messages, tools):
+        if self._clock:
+            self._clock.advance(self._elapsed)
+        if self._error:
+            raise self._error
+        return AssistantTurn(text="", tool_calls=self._tool_calls, raw=self._raw)
+
+
+def _llm_records(rec):
+    return [r for r in rec.records if r["type"] == "llm"]
+
+
+def test_timed_provider_records_call():
+    rec, clock = _recorder()
+    raw = SimpleNamespace(usage=SimpleNamespace(prompt_tokens=12, completion_tokens=7))
+    turn_calls = [ToolCall(id="1", name="t", arguments={})]
+    inner = FakeInner(clock, raw=raw, tool_calls=turn_calls, elapsed=2.0)
+    turn = TimedProvider(inner, rec).generate("sys", [UserMessage(content="hi")], [])
+    (record,) = _llm_records(rec)
+    assert turn.raw is raw
+    assert (record["prompt_tokens"], record["completion_tokens"]) == (12, 7)
+    assert record["retry"] is False
+    assert record["tool_calls"] == 1
+    assert record["duration_s"] == 2.0
+
+
+def test_anthropic_usage_names():
+    rec, clock = _recorder()
+    raw = SimpleNamespace(usage=SimpleNamespace(input_tokens=3, output_tokens=4))
+    TimedProvider(FakeInner(clock, raw=raw), rec).generate("s", [UserMessage(content="x")], [])
+    record = _llm_records(rec)[0]
+    assert (record["prompt_tokens"], record["completion_tokens"]) == (3, 4)
+
+
+@pytest.mark.parametrize("raw", [None, SimpleNamespace()])
+def test_missing_usage_gives_none(raw):
+    rec, clock = _recorder()
+    TimedProvider(FakeInner(clock, raw=raw), rec).generate("s", [UserMessage(content="x")], [])
+    record = _llm_records(rec)[0]
+    assert record["prompt_tokens"] is None
+    assert record["completion_tokens"] is None
+
+
+def test_retry_flag_when_messages_carry_history():
+    rec, clock = _recorder()
+    history = [UserMessage(content="a"), AssistantMessage(text="b", tool_calls=[]), UserMessage(content="c")]
+    TimedProvider(FakeInner(clock), rec).generate("s", history, [])
+    assert _llm_records(rec)[0]["retry"] is True
+
+
+def test_exception_still_records_and_propagates():
+    rec, clock = _recorder()
+    inner = FakeInner(clock, error=RuntimeError("down"), elapsed=1.5)
+    with pytest.raises(RuntimeError):
+        TimedProvider(inner, rec).generate("s", [UserMessage(content="x")], [])
+    (record,) = _llm_records(rec)
+    assert record["duration_s"] == 1.5
+    assert record["tool_calls"] == 0
+
+
+def test_stage_label_from_enclosing_span():
+    rec, clock = _recorder()
+    with rec.stage("missing_required"):
+        TimedProvider(FakeInner(clock), rec).generate("s", [UserMessage(content="x")], [])
+    assert _llm_records(rec)[0]["stage"] == "missing_required"
