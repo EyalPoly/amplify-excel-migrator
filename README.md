@@ -185,6 +185,12 @@ unmapped headers — are reported for a follow-up.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 
+Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
+to the output JSON under `timing`: total wall-clock, LLM time versus local stages (`build_plan` dry-runs,
+approvals, upload), per-stage totals (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
+`final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts and retries.
+Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
+
 ### Quick Start
 
 ```bash

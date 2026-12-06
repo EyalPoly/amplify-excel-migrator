@@ -17,10 +17,12 @@ from typing import Any, Dict, List
 
 import pandas as pd
 
+from amplify_excel_migrator.agent.models import AgentEvent
 from amplify_excel_migrator.agent.pipeline import PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
+from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import ConfigManager
@@ -38,6 +40,10 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     load_ground_truth,
     parse_answers,
 )
+
+
+def stamp_event(event: AgentEvent, recorder: TimingRecorder) -> Dict[str, Any]:
+    return {"kind": event.kind, "payload": event.payload, "ts": recorder.now()}
 
 
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
@@ -132,8 +138,10 @@ def main() -> None:
     )
     orchestrator.set_sheets(workbook.sheets())
 
-    provider: Any = build_provider(args)
+    recorder = TimingRecorder()
+    provider: Any = TimedProvider(build_provider(args), recorder)
     if args.turn_delay > 0:
+        # Outside the timed call so the pacing sleep is not counted as model latency.
         provider = _PacedProvider(provider, args.turn_delay)
 
     events: List[Dict[str, Any]] = []
@@ -144,22 +152,27 @@ def main() -> None:
         workbook=workbook,
         approval_handler=reviewer,
         schema_provider=schema_provider,
-        event_sink=lambda e: events.append({"kind": e.kind, "payload": e.payload}),
+        event_sink=lambda e: events.append(stamp_event(e, recorder)),
         header_resolver=HeaderResolver(provider),
         fk_resolver=FkResolver(provider),
         missing_required_resolver=MissingRequiredResolver(provider),
         max_rounds=args.max_rounds,
+        timing=recorder,
     )
 
     report = pipeline.run()
+    timing = summarize(recorder)
     out = {
         "model": args.model,
         "score": score(events, report),
+        "timing": timing,
         "events": events,
     }
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(out, fh, ensure_ascii=False, indent=2, default=str)
     print(json.dumps(out["score"], ensure_ascii=False, indent=2, default=str))
+    print()
+    print(format_summary(timing))
 
 
 if __name__ == "__main__":
