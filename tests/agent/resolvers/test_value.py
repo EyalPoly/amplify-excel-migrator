@@ -149,3 +149,13 @@ def test_in_groups_prompt_explains_the_dash():
 def test_no_tool_call_returns_none():
     res, _ = _resolve(DEPTH, "Shallow", [None, None])
     assert res is None
+
+
+def test_number_sent_as_a_json_number_is_read_as_text():
+    res, _ = _resolve(WIDTH, "100+", [{**_map(100), "to_value": 100}])
+    assert res.action == "map" and res.to_value == "100"
+
+
+def test_invented_json_number_is_still_rejected():
+    res, _ = _resolve(DEPTH, ">700", [{**_map(700.1), "to_value": 700.1}, {**_map(700.1), "to_value": 700.1}])
+    assert res is None

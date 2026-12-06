@@ -16,11 +16,13 @@ _NUMBER_TYPES = {"Int", "Integer", "Float"}
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
 
 _SYSTEM = (
-    "A value in a spreadsheet cell cannot be imported as its field's type. Decide: 'map' if the cell already "
-    "says the right value and only its writing needs fixing (reformatting, fixing case or spelling, or "
-    "picking the allowed value it clearly means), setting to_value to the corrected value; otherwise "
-    "'ask_human' with to_value null. Never produce a number or a date that the cell does not contain: "
-    "a guess would be invented data, so answer 'ask_human' instead."
+    "A value in a spreadsheet cell cannot be imported as its field's type. Your default is 'map': set "
+    "to_value to the corrected value whenever the cell already says it. That covers a number with a symbol or "
+    "unit mark around it (drop the decoration and keep the digits), a different spelling, case or "
+    "abbreviation, and, for an enum, the allowed value whose meaning matches the cell. Answer 'ask_human' "
+    "(to_value null) only when the cell does not say the value, or says it in a way that needs a person to "
+    "confirm. Never produce a number or a date that the cell does not contain; answering 'ask_human' is "
+    "better than a guess. Asking costs a person a manual answer, so do not ask when a clear reading exists."
 )
 
 _TOOL = ToolSpec(
@@ -48,6 +50,15 @@ class ValueResolution:
     rationale: str
 
 
+def _as_text(value: Any) -> Optional[str]:
+    """The model often sends a number as a JSON number although the tool asks for text."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return str(value)
+    return value if isinstance(value, str) else None
+
+
 def _numbers(text: str) -> set:
     return {float(n) for n in _NUMBER.findall(text)}
 
@@ -71,9 +82,16 @@ def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, ex
             "A dash in this cell separates groups: '25-40' means one group of 25 and one group of 40, "
             "and each part must be valid on its own."
         )
+    if field.get("is_enum") and field.get("inline_enum_values"):
+        lines.append(
+            "The allowed values are identifiers made of words joined by underscores. Match the cell to the one "
+            "whose words contain or mean it: the cell 'Closed' fits PERMANENTLY_CLOSED."
+        )
     lines.append(
-        "Map it only if the cell already says the value. Never produce a number or date the cell does not "
-        "contain; if you cannot tell, answer ask_human."
+        "Map it when the cell clearly says the value: for example the cell '30°' is the number 30, the cell '>5' "
+        "is the number 5, the cell '4-6°' is the range 4-6 written without the symbol, and "
+        "the cell 'Cancelled' is the allowed value CANCELED. Ask a human only if no allowed value or number in the "
+        "cell fits. Never produce a number or date the cell does not contain."
     )
     lines.append(
         "Call submit_value_resolution with action = map or ask_human, to_value = the corrected value "
@@ -97,9 +115,12 @@ class ValueResolver:
                 return "action must be one of map, ask_human."
             if args["action"] == "ask_human":
                 return None
-            to_value = args.get("to_value")
-            if not isinstance(to_value, str) or not to_value.strip():
-                return "On 'map', to_value must be the corrected value. If you cannot give one, answer 'ask_human'."
+            to_value = _as_text(args.get("to_value"))
+            if to_value is None or not to_value.strip():
+                return (
+                    "On 'map', to_value must be one corrected value written as text (a range stays text like '23-26'). "
+                )
+                "If you cannot give one, answer 'ask_human'."
             if to_value == bad_text:
                 return "to_value is the same as the cell value. Give a corrected value, or answer 'ask_human'."
             return self._check_value(field, bad_text, to_value, expected, in_groups)
@@ -112,7 +133,7 @@ class ValueResolver:
         action = args["action"]
         return ValueResolution(
             action=action,
-            to_value=args.get("to_value") if action == "map" else None,
+            to_value=_as_text(args.get("to_value")) if action == "map" else None,
             confidence=float(args.get("confidence", 0.0)),
             rationale=str(args.get("rationale", "")),
         )
