@@ -175,6 +175,8 @@ class DiscerningReviewer:
 
     def _judge_change(self, column: str, value: Any):
         allowed = self.field_enum_values.get(column)
+        if allowed is None:
+            allowed = self.field_enum_values.get(DataTransformer.to_camel_case(column))
         if allowed is not None:
             if str(value) in allowed:
                 return True, "valid enum value"
@@ -249,6 +251,15 @@ def build_field_enum_values(
         t = f.get("type")
         if t in enums:
             out[f["name"]] = set(enums[t])
+        elif f.get("is_custom_type"):
+            # A custom-type sub-field is read from a bare column ('Condition'), so it is keyed by its own name.
+            try:
+                sub_fields = field_parser.parse_model_structure(client.get_model_structure(t)).get("fields", [])
+            except Exception:
+                continue
+            for sub in sub_fields:
+                if sub.get("type") in enums:
+                    out[sub["name"]] = set(enums[sub["type"]])
     return out
 
 
