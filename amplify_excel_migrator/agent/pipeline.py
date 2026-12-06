@@ -1,8 +1,9 @@
 """Deterministic driver: reconcile headers, then resolve FK and missing-required failures via
 single-shot LLM resolvers, with a human approving every proposal. No agentic loop."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -14,6 +15,7 @@ from amplify_excel_migrator.agent.models import (
     ValueMapping,
     ValueMappingProposal,
 )
+from amplify_excel_migrator.agent.timing import TimingRecorder
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.data.transformer import DataTransformer
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
@@ -126,6 +128,7 @@ class PreparationPipeline:
         missing_required_resolver: Any = None,
         max_rounds: int = 5,
         max_failure_groups: int = 50,
+        timing: Optional[TimingRecorder] = None,
     ):
         self.provider = provider
         self.orchestrator = orchestrator
@@ -138,23 +141,31 @@ class PreparationPipeline:
         self.missing_required_resolver = missing_required_resolver
         self.max_rounds = max_rounds
         self.max_failure_groups = max_failure_groups
+        self.timing = timing
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
+
+    def _span(self, name: str) -> ContextManager[Any]:
+        return self.timing.stage(name) if self.timing else nullcontext()
 
     def run(self) -> PipelineReport:
         self._needs_create = []
         self._needs_human = []
         self._needs_value = []
-        unresolved_headers = self._reconcile_headers()
+        with self._span("headers"):
+            unresolved_headers = self._reconcile_headers()
         self._resolve_failures()
 
-        final_plan = self.orchestrator.build_plan()
+        with self._span("final_build_plan"):
+            final_plan = self.orchestrator.build_plan()
         ready = {s.sheet_name: s.record_count for s in final_plan.sheets if s.status == "ready" and s.record_count}
         uploaded = 0
         if ready:
-            selected = self.approval.review_upload(ready)
-            result = self.orchestrator.execute(final_plan, selected_sheets=selected)
+            with self._span("approval"):
+                selected = self.approval.review_upload(ready)
+            with self._span("upload"):
+                result = self.orchestrator.execute(final_plan, selected_sheets=selected)
             uploaded = result.total_success
             self.emit(AgentEvent(kind="upload_result", payload={"total_success": uploaded}))
 
@@ -235,7 +246,8 @@ class PreparationPipeline:
                         payload={"summary": proposal.summary, "renames": [vars(r) for r in valid]},
                     )
                 )
-                result: ApprovalResult = self.approval.review_renames(proposal)
+                with self._span("approval"):
+                    result: ApprovalResult = self.approval.review_renames(proposal)
                 for rn in valid:
                     if result.is_approved(rn.id):
                         self.workbook.rename_column(rn.sheet_name, rn.current_name, rn.new_name)
@@ -247,7 +259,8 @@ class PreparationPipeline:
         prev_total: Optional[int] = None
         prev_picture: frozenset = frozenset()
         for _ in range(self.max_rounds):
-            plan = self.orchestrator.build_plan()
+            with self._span("build_plan"):
+                plan = self.orchestrator.build_plan()
             sheets = self.workbook.sheets()
             total = 0
             failure_keys: List[Tuple[Any, ...]] = []
@@ -282,12 +295,14 @@ class PreparationPipeline:
                         # rejected or left unresolved; asking again would only repeat the question.
                         continue
                     attempted_fk.add(key)
-                    progressed |= self._resolve_fk(sheet_name, group, sheets)
+                    with self._span("fk"):
+                        progressed |= self._resolve_fk(sheet_name, group, sheets)
                 elif (sheet_name, group["column"]) not in attempted_missing:
                     # A fill that worked removes the failure, so meeting it again means the default was
                     # rejected or no value was given; asking again would only repeat the question.
                     attempted_missing.add((sheet_name, group["column"]))
-                    progressed |= self._resolve_missing_required(sheet_name, group, sheets)
+                    with self._span("missing_required"):
+                        progressed |= self._resolve_missing_required(sheet_name, group, sheets)
             if not progressed:
                 return
 
@@ -340,7 +355,8 @@ class PreparationPipeline:
 
     def _approve_mapping(self, mapping: ValueMapping, summary: str) -> bool:
         self.emit(AgentEvent(kind="value_mapping_proposal", payload={"summary": summary, "mappings": [vars(mapping)]}))
-        result = self.approval.review_value_mappings(ValueMappingProposal(summary=summary, mappings=[mapping]))
+        with self._span("approval"):
+            result = self.approval.review_value_mappings(ValueMappingProposal(summary=summary, mappings=[mapping]))
         return bool(result.is_approved(mapping.id))
 
     def _resolve_missing_required(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
@@ -401,7 +417,8 @@ class PreparationPipeline:
         self, sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any], why: str, sheets: Dict[str, Any]
     ) -> bool:
         question = _missing_value_question(sheet_name, group, schema_field, why)
-        answer = self.approval.answer(question).strip()
+        with self._span("approval"):
+            answer = self.approval.answer(question).strip()
         self.emit(
             AgentEvent(
                 kind="human_answer",

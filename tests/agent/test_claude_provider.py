@@ -34,6 +34,7 @@ def test_generate_parses_text_and_tool_calls():
     )
 
     assert turn.text == "Inspecting."
+    assert turn.usage is response.usage
     assert turn.tool_calls == [ToolCall(id="toolu_1", name="read_sheet", arguments={"sheet": "Reporter"})]
 
     _, kwargs = client.messages.create.call_args

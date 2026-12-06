@@ -12,15 +12,18 @@ Example:
 import argparse
 import json
 import logging
+import time
 from getpass import getpass
 from typing import Any, Dict, List
 
 import pandas as pd
 
+from amplify_excel_migrator.agent.models import AgentEvent
 from amplify_excel_migrator.agent.pipeline import PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
+from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import ConfigManager
@@ -38,6 +41,37 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     load_ground_truth,
     parse_answers,
 )
+
+
+class _TimedPacedProvider(_PacedProvider):
+    """Records the pacing sleep as its own span so it is reported as pacing, not as local work."""
+
+    def __init__(self, inner: Any, delay: float, recorder: TimingRecorder):
+        super().__init__(inner, delay)
+        self._recorder = recorder
+
+    def generate(self, system, messages, tools):
+        with self._recorder.stage("pace", kind="pacing"):
+            time.sleep(self._delay)
+        return self._inner.generate(system, messages, tools)
+
+
+def save_partial(
+    path: str, model: str, events: List[Dict[str, Any]], recorder: TimingRecorder, error: BaseException
+) -> None:
+    """A crashed run still leaves its timing and events behind, since the slow part is often what crashed."""
+    out = {
+        "model": model,
+        "crashed": f"{type(error).__name__}: {error}",
+        "timing": summarize(recorder),
+        "events": events,
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, ensure_ascii=False, indent=2, default=str)
+
+
+def stamp_event(event: AgentEvent, recorder: TimingRecorder) -> Dict[str, Any]:
+    return {"kind": event.kind, "payload": event.payload, "ts": recorder.now()}
 
 
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
@@ -132,9 +166,11 @@ def main() -> None:
     )
     orchestrator.set_sheets(workbook.sheets())
 
-    provider: Any = build_provider(args)
+    recorder = TimingRecorder()
+    provider: Any = TimedProvider(build_provider(args), recorder)
     if args.turn_delay > 0:
-        provider = _PacedProvider(provider, args.turn_delay)
+        # Outside the timed call so the pacing sleep is not counted as model latency.
+        provider = _TimedPacedProvider(provider, args.turn_delay, recorder)
 
     events: List[Dict[str, Any]] = []
     reviewer = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)
@@ -144,22 +180,32 @@ def main() -> None:
         workbook=workbook,
         approval_handler=reviewer,
         schema_provider=schema_provider,
-        event_sink=lambda e: events.append({"kind": e.kind, "payload": e.payload}),
+        event_sink=lambda e: events.append(stamp_event(e, recorder)),
         header_resolver=HeaderResolver(provider),
         fk_resolver=FkResolver(provider),
         missing_required_resolver=MissingRequiredResolver(provider),
         max_rounds=args.max_rounds,
+        timing=recorder,
     )
 
-    report = pipeline.run()
+    try:
+        report = pipeline.run()
+    except BaseException as exc:
+        save_partial(args.out, args.model, events, recorder, exc)
+        print(format_summary(summarize(recorder)))
+        raise
+    timing = summarize(recorder)
     out = {
         "model": args.model,
         "score": score(events, report),
+        "timing": timing,
         "events": events,
     }
     with open(args.out, "w", encoding="utf-8") as fh:
         json.dump(out, fh, ensure_ascii=False, indent=2, default=str)
     print(json.dumps(out["score"], ensure_ascii=False, indent=2, default=str))
+    print()
+    print(format_summary(timing))
 
 
 if __name__ == "__main__":
