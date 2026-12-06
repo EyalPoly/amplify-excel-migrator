@@ -58,7 +58,9 @@ class ClaudeProvider(LLMProvider):
             elif block.type == "tool_use":
                 tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=dict(block.input)))
         # raw carries the original content blocks (incl. thinking) for verbatim multi-turn round-trip.
-        return AssistantTurn(text="".join(text_parts), tool_calls=tool_calls, raw=response.content)
+        return AssistantTurn(
+            text="".join(text_parts), tool_calls=tool_calls, raw=response.content, usage=response.usage
+        )
 
     @staticmethod
     def _tool_to_api(tool: ToolSpec) -> Dict[str, Any]:

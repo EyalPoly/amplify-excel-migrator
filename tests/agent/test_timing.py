@@ -87,7 +87,8 @@ def test_summarize_aggregates():
     assert calls["mean_s"] == 2.0
     assert calls["p50_s"] == 2.0
     assert calls["max_s"] == 3.0
-    assert calls["retries"] == 1
+    assert calls["reasks"] == 1
+    assert calls["errors"] == 0
     assert calls["prompt_tokens"] == 30
     assert summary["by_stage"]["build_plan"]["count"] == 2
     assert calls["slowest"][0]["duration_s"] == 3.0
@@ -132,8 +133,9 @@ def test_llm_vs_local_ignores_nested_spans():
 
 
 class FakeInner(LLMProvider):
-    def __init__(self, clock=None, raw=None, error=None, elapsed=1.0, tool_calls=None):
+    def __init__(self, clock=None, raw=None, error=None, elapsed=1.0, tool_calls=None, usage=None):
         self._clock, self._raw, self._error, self._elapsed = clock, raw, error, elapsed
+        self._usage = usage
         self._tool_calls = tool_calls or []
 
     def generate(self, system, messages, tools):
@@ -141,7 +143,7 @@ class FakeInner(LLMProvider):
             self._clock.advance(self._elapsed)
         if self._error:
             raise self._error
-        return AssistantTurn(text="", tool_calls=self._tool_calls, raw=self._raw)
+        return AssistantTurn(text="", tool_calls=self._tool_calls, raw=self._raw, usage=self._usage)
 
 
 def _llm_records(rec):
@@ -158,14 +160,15 @@ def test_timed_provider_records_call():
     assert turn.raw is raw
     assert (record["prompt_tokens"], record["completion_tokens"]) == (12, 7)
     assert record["retry"] is False
+    assert record["error"] is False
     assert record["tool_calls"] == 1
     assert record["duration_s"] == 2.0
 
 
 def test_anthropic_usage_names():
     rec, clock = _recorder()
-    raw = SimpleNamespace(usage=SimpleNamespace(input_tokens=3, output_tokens=4))
-    TimedProvider(FakeInner(clock, raw=raw), rec).generate("s", [UserMessage(content="x")], [])
+    usage = SimpleNamespace(input_tokens=3, output_tokens=4)
+    TimedProvider(FakeInner(clock, raw=["blocks"], usage=usage), rec).generate("s", [UserMessage(content="x")], [])
     record = _llm_records(rec)[0]
     assert (record["prompt_tokens"], record["completion_tokens"]) == (3, 4)
 
@@ -194,6 +197,8 @@ def test_exception_still_records_and_propagates():
     (record,) = _llm_records(rec)
     assert record["duration_s"] == 1.5
     assert record["tool_calls"] == 0
+    assert record["error"] is True
+    assert summarize(rec)["calls"]["errors"] == 1
 
 
 def test_stage_label_from_enclosing_span():
@@ -226,3 +231,20 @@ def test_by_stage_reports_llm_time_per_stage():
     by_stage = summarize(rec)["by_stage"]
     assert by_stage["fk"]["llm_s"] == 4.0
     assert by_stage["approval"]["llm_s"] == 1.0
+
+
+def test_tokens_are_none_when_no_call_reports_usage():
+    rec, clock = _recorder()
+    _call(rec, clock, 1.0, prompt=None, completion=None)
+    summary = summarize(rec)
+    assert summary["calls"]["prompt_tokens"] is None
+    assert summary["calls"]["completion_tokens"] is None
+    assert "Tokens: n/a" in format_summary(summary)
+
+
+def test_summary_table_says_reasks_not_retries():
+    rec, clock = _recorder()
+    _call(rec, clock, 1.0)
+    text = format_summary(summarize(rec))
+    assert "re-asks" in text
+    assert "retries" not in text

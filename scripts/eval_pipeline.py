@@ -56,6 +56,20 @@ class _TimedPacedProvider(_PacedProvider):
         return self._inner.generate(system, messages, tools)
 
 
+def save_partial(
+    path: str, model: str, events: List[Dict[str, Any]], recorder: TimingRecorder, error: BaseException
+) -> None:
+    """A crashed run still leaves its timing and events behind, since the slow part is often what crashed."""
+    out = {
+        "model": model,
+        "crashed": f"{type(error).__name__}: {error}",
+        "timing": summarize(recorder),
+        "events": events,
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(out, fh, ensure_ascii=False, indent=2, default=str)
+
+
 def stamp_event(event: AgentEvent, recorder: TimingRecorder) -> Dict[str, Any]:
     return {"kind": event.kind, "payload": event.payload, "ts": recorder.now()}
 
@@ -174,7 +188,12 @@ def main() -> None:
         timing=recorder,
     )
 
-    report = pipeline.run()
+    try:
+        report = pipeline.run()
+    except BaseException as exc:
+        save_partial(args.out, args.model, events, recorder, exc)
+        print(format_summary(summarize(recorder)))
+        raise
     timing = summarize(recorder)
     out = {
         "model": args.model,

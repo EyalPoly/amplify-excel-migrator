@@ -3,7 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from eval_pipeline import stamp_event  # noqa: E402
+from eval_pipeline import save_partial, stamp_event  # noqa: E402
 
 from amplify_excel_migrator.agent.models import AgentEvent  # noqa: E402
 from amplify_excel_migrator.agent.timing import TimingRecorder  # noqa: E402
@@ -34,3 +34,21 @@ def test_paced_provider_sleep_is_reported_as_pacing(monkeypatch):
 
     (span,) = recorder.records
     assert (span["name"], span["kind"], span["duration_s"]) == ("pace", "pacing", 2.5)
+
+
+def test_save_partial_writes_timing_and_events_for_a_crashed_run(tmp_path):
+    import json
+
+    now = [0.0]
+    recorder = TimingRecorder(clock=lambda: now[0])
+    with recorder.stage("fk"):
+        now[0] = 2.0
+    out = tmp_path / "partial.json"
+
+    save_partial(str(out), "qwen", [{"kind": "dry_run", "payload": {}, "ts": 1.0}], recorder, RuntimeError("down"))
+
+    data = json.loads(out.read_text())
+    assert data["model"] == "qwen"
+    assert data["crashed"] == "RuntimeError: down"
+    assert data["timing"]["by_stage"]["fk"]["total_s"] == 2.0
+    assert data["events"][0]["kind"] == "dry_run"

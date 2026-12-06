@@ -789,3 +789,31 @@ def test_spans_unwound_when_resolver_raises():
         pipe.run()
 
     assert recorder.current_stage() == ""
+
+
+def _run_missing_required(recorder):
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
+    orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "why")})
+    events = []
+    pipe = _missing_pipeline(wb, orch, AnsweringHandler(answers=["Sharks"]), resolver, events)
+    pipe.timing = recorder
+    pipe._resolve_failures()
+    return [(e.kind, e.payload) for e in events], wb
+
+
+def test_recorder_does_not_change_events_or_workbook():
+    plain_events, plain_wb = _run_missing_required(None)
+    timed_events, timed_wb = _run_missing_required(TimingRecorder())
+
+    assert timed_events == plain_events
+    assert timed_wb.sheets()["Observation"].equals(plain_wb.sheets()["Observation"])
+
+
+def test_missing_required_spans_cover_resolver_and_human_answer():
+    recorder = TimingRecorder()
+    _run_missing_required(recorder)
+
+    stages = _span_stages(recorder)
+    assert "missing_required" in stages
+    assert "missing_required/approval" in stages

@@ -45,6 +45,7 @@ class TimingRecorder:
         completion_tokens: Optional[int],
         retry: bool,
         tool_calls: int,
+        error: bool = False,
     ) -> None:
         self.records.append(
             {
@@ -56,12 +57,14 @@ class TimingRecorder:
                 "completion_tokens": completion_tokens,
                 "retry": retry,
                 "tool_calls": tool_calls,
+                "error": error,
             }
         )
 
 
-def _usage_tokens(raw: Any) -> Tuple[Optional[int], Optional[int]]:
-    usage = getattr(raw, "usage", None)
+def _usage_tokens(turn: AssistantTurn) -> Tuple[Optional[int], Optional[int]]:
+    # Anthropic keeps usage off `raw` (raw is the content blocks), so `turn.usage` is checked first.
+    usage = turn.usage if turn.usage is not None else getattr(turn.raw, "usage", None)
     if usage is None:
         return None, None
     prompt = getattr(usage, "prompt_tokens", None)
@@ -85,7 +88,7 @@ class TimedProvider(LLMProvider):
             turn = self._inner.generate(system, messages, tools)
             return turn
         finally:
-            prompt, completion = _usage_tokens(turn.raw) if turn else (None, None)
+            prompt, completion = _usage_tokens(turn) if turn else (None, None)
             self._recorder.record_call(
                 start_s=start,
                 duration_s=self._recorder.now() - start,
@@ -94,6 +97,7 @@ class TimedProvider(LLMProvider):
                 # structured_call resends the earlier exchange when it retries, so history means a retry.
                 retry=len(messages) > 1,
                 tool_calls=len(turn.tool_calls) if turn else 0,
+                error=turn is None,
             )
 
 
@@ -104,8 +108,9 @@ def _percentile(sorted_values: List[float], p: float) -> float:
     return sorted_values[min(rank, len(sorted_values)) - 1]
 
 
-def _token_sum(calls: List[Dict[str, Any]], key: str) -> int:
-    return sum(c[key] for c in calls if c[key] is not None)
+def _token_sum(calls: List[Dict[str, Any]], key: str) -> Optional[int]:
+    reported = [c[key] for c in calls if c[key] is not None]
+    return sum(reported) if reported else None
 
 
 def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
@@ -145,11 +150,18 @@ def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
             "max_s": durations[-1] if durations else 0.0,
             "prompt_tokens": _token_sum(calls, "prompt_tokens"),
             "completion_tokens": _token_sum(calls, "completion_tokens"),
-            "retries": sum(1 for c in calls if c["retry"]),
+            "reasks": sum(1 for c in calls if c["retry"]),
+            "errors": sum(1 for c in calls if c["error"]),
             "slowest": sorted(calls, key=lambda c: c["duration_s"], reverse=True)[:SLOWEST_CALLS],
         },
         "records": recorder.records,
     }
+
+
+def _format_tokens(calls: Dict[str, Any]) -> str:
+    if calls["prompt_tokens"] is None and calls["completion_tokens"] is None:
+        return "n/a (provider reported no usage)"
+    return f"prompt {calls['prompt_tokens']}  completion {calls['completion_tokens']}"
 
 
 def format_summary(summary: Dict[str, Any]) -> str:
@@ -164,8 +176,9 @@ def format_summary(summary: Dict[str, Any]) -> str:
         f"pacing {split['pacing_s']:.1f}s {share(split['pacing_s'])}, "
         f"other {split['other_s']:.1f}s {share(split['other_s'])})",
         f"LLM calls: {calls['count']}  mean {calls['mean_s']:.2f}s  p50 {calls['p50_s']:.2f}s  "
-        f"p95 {calls['p95_s']:.2f}s  max {calls['max_s']:.2f}s  retries {calls['retries']}",
-        f"Tokens: prompt {calls['prompt_tokens']}  completion {calls['completion_tokens']}",
+        f"p95 {calls['p95_s']:.2f}s  max {calls['max_s']:.2f}s  "
+        f"re-asks {calls['reasks']}  errors {calls['errors']}",
+        f"Tokens: {_format_tokens(calls)}",
         "Stages (inclusive of nested stages and the LLM time inside them):",
     ]
     for name, entry in sorted(summary["by_stage"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
