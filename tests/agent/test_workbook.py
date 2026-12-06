@@ -121,3 +121,23 @@ def test_add_column_existing_raises_valueerror():
         assert False, "expected ValueError"
     except ValueError:
         pass
+
+
+def test_apply_value_mapping_writes_text_into_numeric_column_with_blanks():
+    # A human answer is text; pandas 3 refuses to upcast a float64 column on assignment.
+    editor = WorkbookEditor({"S": pd.DataFrame({"Count": [3, None]})})
+    filled = editor.apply_value_mapping("S", "Count", None, "1")
+    assert filled == 1
+    assert editor.sheets()["S"]["Count"].tolist() == [3, "1"]
+
+
+def test_apply_value_mapping_writes_text_over_an_int_value():
+    editor = WorkbookEditor({"S": pd.DataFrame({"Count": [3, 4]})})
+    editor.apply_value_mapping("S", "Count", 4, "four")
+    assert editor.sheets()["S"]["Count"].tolist() == [3, "four"]
+
+
+def test_apply_value_mapping_writes_a_number_into_text_column_with_blanks():
+    editor = WorkbookEditor({"S": pd.DataFrame({"code": ["a", None]})})
+    editor.apply_value_mapping("S", "code", None, 5)
+    assert editor.sheets()["S"]["code"].tolist() == ["a", 5]

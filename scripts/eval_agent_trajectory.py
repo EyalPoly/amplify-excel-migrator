@@ -88,6 +88,16 @@ def load_ground_truth(path: str) -> GroundTruth:
     return GroundTruth({sheet: headers or {} for sheet, headers in data.items()})
 
 
+def parse_answers(pairs: Optional[List[str]]) -> Dict[str, str]:
+    answers: Dict[str, str] = {}
+    for pair in pairs or []:
+        field_name, sep, value = pair.partition("=")
+        if not sep or not field_name.strip() or not value.strip():
+            raise SystemExit(f"--answer expects FIELD=VALUE, got {pair!r}")
+        answers[field_name.strip()] = value.strip()
+    return answers
+
+
 class DiscerningReviewer:
     """Approves proposals that look correct, rejects the rest, logging every decision.
 
@@ -98,11 +108,19 @@ class DiscerningReviewer:
       member; otherwise approved when non-empty. Invalid enum values are rejected,
       which exercises the agent's re-propose loop.
     - upload: approves every ready sheet so the mock uploader runs.
+    - questions: answered from the `answers` argument by the field quoted in the question; anything unscripted
+      is declined. (The `--answer FIELD=VALUE` flag lives in scripts/eval_pipeline.py.)
     """
 
-    def __init__(self, field_enum_values: Dict[str, Set[str]], ground_truth: GroundTruth):
+    def __init__(
+        self,
+        field_enum_values: Dict[str, Set[str]],
+        ground_truth: GroundTruth,
+        answers: Optional[Dict[str, str]] = None,
+    ):
         self.field_enum_values = field_enum_values
         self.ground_truth = ground_truth
+        self.answers = answers or {}
         self.log: List[Dict[str, Any]] = []
 
     def review_renames(self, proposal: ColumnRenameProposal) -> ApprovalResult:
@@ -148,6 +166,12 @@ class DiscerningReviewer:
                 }
             )
         return ApprovalResult(approved_ids=approved, rejected_ids=rejected)
+
+    def answer(self, question: str) -> str:
+        # Unscripted questions are declined ("") so they surface as unresolved rather than as a guess.
+        value = next((v for field_name, v in self.answers.items() if f"'{field_name}'" in question), "")
+        self.log.append({"kind": "answer", "question": question, "answer": value})
+        return value
 
     def _judge_change(self, column: str, value: Any):
         allowed = self.field_enum_values.get(column)

@@ -53,7 +53,13 @@ class WorkbookEditor:
         mask = df[column].isna() if from_value is None else df[column] == from_value
         if not mask.any():
             raise ValueError(f"Value {from_value!r} not present in column '{column}' of sheet '{sheet_name}'")
-        df.loc[mask, column] = to_value
+        try:
+            df.loc[mask, column] = to_value
+        except TypeError:
+            # pandas refuses to upcast a typed column on assignment (text into float64 with blanks, a number
+            # into str). The transformer parses each cell's text anyway, so a mixed object column is safe.
+            df[column] = df[column].astype(object)
+            df.loc[mask, column] = to_value
         return int(mask.sum())
 
     def add_column(self, sheet_name: str, column: str, value: Any) -> int:

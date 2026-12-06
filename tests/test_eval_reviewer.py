@@ -1,0 +1,72 @@
+"""The pipeline eval's scripted human: answers by field, declines what it wasn't scripted for, and
+the score surfaces what was left without a value."""
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from eval_agent_trajectory import DiscerningReviewer, GroundTruth, parse_answers  # noqa: E402
+from eval_pipeline import score  # noqa: E402
+
+from amplify_excel_migrator.agent.pipeline import PipelineReport  # noqa: E402
+
+
+def _reviewer(answers=None):
+    return DiscerningReviewer({}, GroundTruth({}), answers=answers)
+
+
+def test_answer_returns_the_scripted_value_for_the_field_the_question_names():
+    reviewer = _reviewer({"groupId": "Sharks"})
+    question = "Sheet 'Observation': required field 'groupId' is empty in 2 row(s)"
+    assert reviewer.answer(question) == "Sharks"
+    assert reviewer.log == [{"kind": "answer", "question": question, "answer": "Sharks"}]
+
+
+def test_answer_declines_a_question_it_has_no_value_for():
+    reviewer = _reviewer({"groupId": "Sharks"})
+    assert reviewer.answer("required field 'count' is empty") == ""
+    assert reviewer.log[-1]["answer"] == ""
+
+
+def test_answer_matches_the_whole_quoted_field_name_not_a_prefix():
+    assert _reviewer({"group": "Sharks"}).answer("required field 'groupId' is empty") == ""
+
+
+def test_reviewer_built_without_answers_declines():
+    # eval_agent_trajectory.py constructs the reviewer without answers; its ask_user path must not crash.
+    assert DiscerningReviewer({}, GroundTruth({})).answer("required field 'groupId'") == ""
+
+
+def test_parse_answers_splits_on_the_first_equals():
+    assert parse_answers(["groupId=Sharks", " count = 1 ", "note=a=b"]) == {
+        "groupId": "Sharks",
+        "count": "1",
+        "note": "a=b",
+    }
+    assert parse_answers(None) == {}
+
+
+@pytest.mark.parametrize("bad", ["groupId", "=Sharks", "groupId=", "groupId=  "])
+def test_parse_answers_rejects_malformed_pairs(bad):
+    with pytest.raises(SystemExit):
+        parse_answers([bad])
+
+
+def test_pipeline_score_reports_needs_value_and_missing_required_counts():
+    report = PipelineReport(
+        needs_value=[{"sheet": "Observation", "column": "group", "rows": 2, "reason": "no answer given"}]
+    )
+    events = [
+        {"kind": "missing_required_resolution", "payload": {}},
+        {"kind": "human_answer", "payload": {}},
+        {"kind": "report", "payload": {}},
+    ]
+
+    result = score(events, report)
+
+    assert result["needs_value"] == report.needs_value
+    assert result["counts"]["missing_required_resolutions"] == 1
+    assert result["counts"]["human_answers"] == 1

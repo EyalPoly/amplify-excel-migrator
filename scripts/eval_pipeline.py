@@ -5,6 +5,7 @@ Example:
     .venv/bin/python scripts/eval_pipeline.py \
         --excel "/path/to/med data 1-5000.xlsx" \
         --sheet-as Observation --model qwen2.5-agent:7b \
+        --answer groupId=<a group name> \
         --out scripts/pipeline_output.json
 """
 
@@ -19,6 +20,7 @@ import pandas as pd
 from amplify_excel_migrator.agent.pipeline import PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
+from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import ConfigManager
@@ -33,6 +35,8 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     build_field_enum_values,
     build_provider,
     build_schema_provider,
+    load_ground_truth,
+    parse_answers,
 )
 
 
@@ -45,11 +49,14 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
         "counts": {
             "rename_batches": kinds.count("rename_proposal"),
             "value_mapping_batches": kinds.count("value_mapping_proposal"),
+            "missing_required_resolutions": kinds.count("missing_required_resolution"),
+            "human_answers": kinds.count("human_answer"),
             "dry_runs": kinds.count("dry_run"),
             "upload_attempts": kinds.count("upload_result"),
         },
         "needs_create": report.needs_create,
         "needs_human": report.needs_human,
+        "needs_value": report.needs_value,
         "unresolved_headers": report.unresolved_headers,
         "remaining_groups": report.remaining_groups,
     }
@@ -69,7 +76,18 @@ def main() -> None:
     p.add_argument("--max-rounds", type=int, default=5)
     p.add_argument("--turn-delay", type=float, default=0.0)
     p.add_argument("--out", default="scripts/pipeline_output.json")
+    p.add_argument("--ground-truth", default="evals/header_ground_truth.yaml")
+    p.add_argument(
+        "--answer",
+        action="append",
+        metavar="FIELD=VALUE",
+        help="Scripted human answer for a required field the pipeline asks about (repeatable), e.g. groupId=Sharks.",
+    )
     args = p.parse_args()
+
+    # Before the Cognito prompt, so a bad fixture path or --answer fails before you type a password.
+    ground_truth = load_ground_truth(args.ground_truth)
+    answers = parse_answers(args.answer)
 
     logging.getLogger("amplify_excel_migrator").setLevel(logging.WARNING)
 
@@ -119,7 +137,7 @@ def main() -> None:
         provider = _PacedProvider(provider, args.turn_delay)
 
     events: List[Dict[str, Any]] = []
-    reviewer = DiscerningReviewer(field_enum_values)
+    reviewer = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)
     pipeline = PreparationPipeline(
         provider=provider,
         orchestrator=orchestrator,
@@ -129,6 +147,7 @@ def main() -> None:
         event_sink=lambda e: events.append({"kind": e.kind, "payload": e.payload}),
         header_resolver=HeaderResolver(provider),
         fk_resolver=FkResolver(provider),
+        missing_required_resolver=MissingRequiredResolver(provider),
         max_rounds=args.max_rounds,
     )
 
