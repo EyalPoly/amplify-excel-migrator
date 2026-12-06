@@ -4,6 +4,7 @@ import math
 import pandas as pd
 import re
 import unicodedata
+from dataclasses import dataclass
 from datetime import datetime, time
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -14,6 +15,19 @@ CHECKED_AWS_TYPES = frozenset({"AWSTime", "AWSURL", "AWSEmail"})
 _AWS_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$")
 _AWS_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://\S+$")
 _AWS_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@dataclass
+class SubFieldError:
+    sub_field: str
+    value: Any
+    message: str
+
+
+class CustomTypeParseError(ValueError):
+    def __init__(self, errors: List[SubFieldError]):
+        self.errors = errors
+        super().__init__(" | ".join(e.message for e in errors))
 
 
 class FieldParser:
@@ -180,7 +194,9 @@ class FieldParser:
 
         field_values, max_count = self._collect_custom_type_fields_values(row, custom_type_fields)
         if max_count > 1:
-            max_count = self._divide_totals(custom_type_fields, custom_type_name, field_values, max_count, total_fields)
+            max_count = self._divide_totals(
+                row, custom_type_fields, custom_type_name, field_values, max_count, total_fields
+            )
 
         custom_type_objects = self._build_custom_type_objects(
             row, custom_type_fields, custom_type_name, field_values, max_count, fill_unknown
@@ -216,6 +232,7 @@ class FieldParser:
 
     def _divide_totals(
         self,
+        row: pd.Series,
         custom_type_fields: list,
         custom_type_name: str,
         field_values: Dict[str, list],
@@ -227,14 +244,19 @@ class FieldParser:
         A total smaller than the group count can't give every group a member, so the groups are merged
         into one with mean values. Returns the resulting group count.
         """
-        totals = {
-            field["name"]: self._parse_group_value(field, field_values[field["name"]][0])
-            for field in custom_type_fields
-            if field["name"] in total_fields
-            and field["type"] in ("Int", "Integer")
-            and len(field_values[field["name"]]) == 1
-            and field_values[field["name"]][0] is not None
-        }
+        totals = {}
+        for field in custom_type_fields:
+            name = field["name"]
+            if (
+                name in total_fields
+                and field["type"] in ("Int", "Integer")
+                and len(field_values[name]) == 1
+                and field_values[name][0] is not None
+            ):
+                try:
+                    totals[name] = self._parse_group_value(field, field_values[name][0])
+                except ValueError as e:
+                    raise CustomTypeParseError([SubFieldError(name, row[name], str(e))]) from e
         if not totals:
             return group_count
 
@@ -281,7 +303,9 @@ class FieldParser:
     def _parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
         parsed_value = self.parse_field_input(field, field["name"], value, average_ranges=average_ranges)
         if parsed_value is None:
-            raise ValueError(f"'{field['name']}' could not be parsed as {field['type']} (value: '{value}')")
+            raise ValueError(
+                f"'{field['name']}' could not be parsed as {self.expected_format(field)} (value: '{value}')"
+            )
         return parsed_value
 
     @staticmethod
@@ -309,6 +333,7 @@ class FieldParser:
         fill_unknown: bool = False,
     ) -> list:
         custom_type_objects = []
+        sub_field_errors: Dict[str, SubFieldError] = {}
 
         for i in range(max_count):
             obj = {}
@@ -336,10 +361,18 @@ class FieldParser:
                     else:
                         continue
 
-                obj[custom_field_name] = self._parse_group_value(custom_field, value)
+                try:
+                    obj[custom_field_name] = self._parse_group_value(custom_field, value)
+                except ValueError as e:
+                    sub_field_errors.setdefault(
+                        custom_field_name, SubFieldError(custom_field_name, row[custom_field_name], str(e))
+                    )
 
             if obj:
                 custom_type_objects.append(obj)
+
+        if sub_field_errors:
+            raise CustomTypeParseError(list(sub_field_errors.values()))
 
         return custom_type_objects
 

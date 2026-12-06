@@ -7,6 +7,7 @@ from typing import Dict, Any, Optional, List, Set, Tuple
 import pandas as pd
 
 from amplify_excel_migrator.schema import FieldParser
+from amplify_excel_migrator.schema.field_parser import CustomTypeParseError
 from amplify_excel_migrator.migration.models import FieldError
 from amplify_excel_migrator.data.similarity import closest
 
@@ -115,6 +116,13 @@ class DataTransformer:
                         column=e.column, value=e.value, kind=e.kind, message=str(e), closest_existing=e.closest_existing
                     )
                 )
+            except CustomTypeParseError as e:
+                field_errors.extend(
+                    FieldError(
+                        column=f"{field['name']}.{sub.sub_field}", value=sub.value, kind="parse", message=sub.message
+                    )
+                    for sub in e.errors
+                )
             except ValueError as e:
                 field_errors.append(FieldError(column=field["name"], value=None, kind="other", message=str(e)))
 
@@ -186,14 +194,17 @@ class DataTransformer:
         if field["is_id"]:
             return self._resolve_foreign_key(field, value, fk_lookup_cache)
         elif field["is_list"] and field["is_scalar"]:
-            return self.field_parser.parse_scalar_array(field, field_name, row_dict[field_name])
+            try:
+                return self.field_parser.parse_scalar_array(field, field_name, row_dict[field_name])
+            except ValueError as e:
+                raise FieldParseError(str(e), column=field_name, value=row_dict[field_name], kind="parse") from e
         else:
             result = self.field_parser.parse_field_input(
                 field, field_name, value, average_ranges=field_name not in (group_totals or set())
             )
             if result is None:
                 raise FieldParseError(
-                    f"'{field_name}' could not be parsed as {field['type']} (value: '{value}')",
+                    f"'{field_name}' could not be parsed as {FieldParser.expected_format(field)} (value: '{value}')",
                     column=field_name,
                     value=value,
                     kind="parse",
