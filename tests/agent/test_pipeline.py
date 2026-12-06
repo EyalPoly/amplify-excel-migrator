@@ -1,8 +1,10 @@
+import pytest
 import pandas as pd
 
 from amplify_excel_migrator.agent.models import ApprovalResult
 from amplify_excel_migrator.agent.pipeline import PreparationPipeline, unmatched_headers
 from amplify_excel_migrator.agent.resolvers.header import HeaderMapping
+from amplify_excel_migrator.agent.timing import TimingRecorder
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 
 
@@ -707,3 +709,83 @@ def test_no_resolver_output_for_a_required_fk_still_asks_the_human():
     assert len(approval.seen_questions) == 1
     assert pipe._needs_value == []
     assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
+
+
+def _timed_pipeline(wb, orch, recorder, header_resolver=None, fk_resolver=None, approval=None):
+    return PreparationPipeline(
+        None,
+        orch,
+        wb,
+        approval or FullHandler(),
+        _schema_provider,
+        lambda e: None,
+        header_resolver or FakeHeaderResolver([]),
+        fk_resolver or FakeFkResolver([]),
+        timing=recorder,
+    )
+
+
+def _clean_ready_plan():
+    plan = _plan("Observation", [])
+    plan.sheets[0].record_count = 1
+    return plan
+
+
+def _span_stages(recorder):
+    return [r["stage"] for r in recorder.records if r["type"] == "span"]
+
+
+def test_run_without_timing_is_unchanged():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["u1"], "count": [1]})})
+    pipe = _timed_pipeline(wb, UploadingOrchestrator([_clean_ready_plan()], 1), None)
+
+    report = pipe.run()
+
+    assert report.uploaded == 1
+
+
+def test_run_with_timing_records_stage_spans():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["u1"], "count": [1]})})
+    recorder = TimingRecorder()
+    _timed_pipeline(wb, UploadingOrchestrator([_clean_ready_plan()], 1), recorder).run()
+
+    stages = _span_stages(recorder)
+    assert {"headers", "build_plan", "final_build_plan", "approval", "upload"} <= set(stages)
+
+
+def test_rename_approval_is_nested_under_headers():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"By": ["u1"], "count": [1]})})
+    recorder = TimingRecorder()
+    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId", 0.8, "author")])
+    _timed_pipeline(wb, UploadingOrchestrator([_clean_ready_plan()], 1), recorder, header_resolver=resolver).run()
+
+    assert "headers/approval" in _span_stages(recorder)
+
+
+def test_resolver_stage_spans_wrap_fk_and_its_approval():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["x"], "count": [1]})})
+    plans = [_plan("Observation", [_fk_failure("byUserId", "x", ["u1"])]), _clean_ready_plan()]
+    recorder = TimingRecorder()
+    fk = FakeFkResolver([FkResolution("map", "u1", 0.7, "typo")])
+    _timed_pipeline(wb, UploadingOrchestrator(plans, 1), recorder, fk_resolver=fk).run()
+
+    stages = _span_stages(recorder)
+    assert "fk" in stages
+    assert "fk/approval" in stages
+
+
+class RaisingFkResolver:
+    def resolve(self, sheet_name, column, bad_value, closest_existing):
+        raise RuntimeError("model down")
+
+
+def test_spans_unwound_when_resolver_raises():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["x"], "count": [1]})})
+    plans = [_plan("Observation", [_fk_failure("byUserId", "x", ["u1"])])]
+    recorder = TimingRecorder()
+    pipe = _timed_pipeline(wb, FakeOrchestrator(plans), recorder, fk_resolver=RaisingFkResolver())
+
+    with pytest.raises(RuntimeError):
+        pipe.run()
+
+    assert recorder.current_stage() == ""
