@@ -159,3 +159,19 @@ def test_number_sent_as_a_json_number_is_read_as_text():
 def test_invented_json_number_is_still_rejected():
     res, _ = _resolve(DEPTH, ">700", [{**_map(700.1), "to_value": 700.1}, {**_map(700.1), "to_value": 700.1}])
     assert res is None
+
+
+def _cond(*values):
+    return {**COND, "inline_enum_values": list(values)}
+
+
+def test_prompt_names_the_allowed_value_that_shares_a_word_with_the_cell():
+    field = _cond("NA", "ALIVE_AND_FREE", "FOUND_DEAD", "CAUGHT_AND_RELEASED")
+    _, provider = _resolve(field, "Released", [ASK])
+    assert "share a word with the cell: CAUGHT_AND_RELEASED." in provider.users[0]
+
+
+def test_hint_ignores_filler_words_and_gives_none_when_nothing_matches():
+    field = _cond("NA", "ALIVE_AND_FREE", "FOUND_DEAD")
+    _, provider = _resolve(field, "and F", [ASK])
+    assert "share a word" not in provider.users[0]

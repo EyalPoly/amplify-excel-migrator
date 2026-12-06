@@ -59,6 +59,16 @@ def _as_text(value: Any) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
+_FILLER_WORDS = {"and", "or", "of", "na"}
+
+
+def _enum_hint(allowed: List[str], cell_text: str) -> List[str]:
+    """Allowed values sharing a word with the cell. The 7B model sometimes misses 'Alive' in ALIVE_AND_FREE
+    and asks a person about thousands of rows, so the match is pointed out; the model still decides."""
+    cell_words = set(re.findall(r"\w+", cell_text.casefold())) - _FILLER_WORDS
+    return [v for v in allowed if cell_words & (set(v.casefold().split("_")) - _FILLER_WORDS)]
+
+
 def _numbers(text: str) -> set:
     return {float(n) for n in _NUMBER.findall(text)}
 
@@ -83,6 +93,9 @@ def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, ex
             "and each part must be valid on its own."
         )
     if field.get("is_enum") and field.get("inline_enum_values"):
+        shared = _enum_hint(field["inline_enum_values"], bad_text)
+        if shared:
+            lines.append(f"Allowed values that share a word with the cell: {', '.join(shared)}.")
         lines.append(
             "The allowed values are identifiers made of words joined by underscores. Match the cell to the one "
             "whose words contain or mean it: the cell 'Closed' fits PERMANENTLY_CLOSED."
