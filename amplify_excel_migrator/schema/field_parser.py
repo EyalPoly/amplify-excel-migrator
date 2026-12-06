@@ -2,11 +2,18 @@ from typing import Dict, Any, Collection, List, Optional
 import logging
 import math
 import pandas as pd
+import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, time
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+CHECKED_AWS_TYPES = frozenset({"AWSTime", "AWSURL", "AWSEmail"})
+
+_AWS_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$")
+_AWS_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://\S+$")
+_AWS_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
 class FieldParser:
@@ -370,13 +377,53 @@ class FieldParser:
                 logger.error(f"Invalid Boolean value for {context}: {input_value}")
                 return None
         elif field.get("is_enum", False):
-            return str(input_value).strip().replace(" ", "_").upper()
+            enum_value = str(input_value).strip().replace(" ", "_").upper()
+            allowed = field.get("inline_enum_values")
+            return enum_value if not allowed or enum_value in allowed else None
         elif field["type"] == "AWSDate":
             return self.parse_date(input_value)
         elif field["type"] == "AWSDateTime":
             return self.parse_datetime(input_value)
+        elif field["type"] == "AWSTime":
+            return self._parse_aws_time(input_value)
+        elif field["type"] in CHECKED_AWS_TYPES:
+            pattern = _AWS_URL if field["type"] == "AWSURL" else _AWS_EMAIL
+            text = str(input_value).strip()
+            return text if pattern.match(text) else None
         else:
             return str(input_value).strip()
+
+    @staticmethod
+    def _parse_aws_time(input_value: Any) -> Optional[str]:
+        text = input_value.strftime("%H:%M:%S") if isinstance(input_value, time) else str(input_value).strip()
+        if re.match(r"^\d:", text):
+            text = "0" + text
+        return text if _AWS_TIME.match(text) else None
+
+    @staticmethod
+    def expected_format(field: Dict[str, Any]) -> str:
+        field_type = field["type"]
+        values = field.get("inline_enum_values")
+        if field.get("is_enum") and values:
+            return f"{field_type} (one of {', '.join(values)})"
+        return {
+            "AWSTime": "AWSTime (hh:mm[:ss[.sss]], optional Z or ±hh:mm)",
+            "AWSURL": "AWSURL (scheme://…)",
+            "AWSEmail": "AWSEmail (name@domain.tld)",
+        }.get(field_type, str(field_type))
+
+    def value_fits(self, field: Dict[str, Any], value: Any, in_groups: bool = False) -> bool:
+        """Whether the transformer would read this cell value for the field without a parse failure."""
+        field_name = field.get("name", "")
+        if field.get("is_list") and field.get("is_scalar"):
+            try:
+                return self.parse_scalar_array(field, field_name, value) is not None
+            except ValueError:
+                return False
+        if in_groups and isinstance(value, str) and "-" in value:
+            parts = [p.strip() for p in value.split("-") if p.strip()]
+            return all(self.parse_field_input(field, field_name, self.clean_input(p)) is not None for p in parts)
+        return self.parse_field_input(field, field_name, self.clean_input(value)) is not None
 
     def parse_field_input(
         self, field: Dict[str, Any], field_name: str, input_value: Any, average_ranges: bool = False
@@ -442,18 +489,27 @@ class FieldParser:
             if not cleaned_value or (isinstance(cleaned_value, str) and not cleaned_value.strip()):
                 continue
 
+            checked = field["type"] in CHECKED_AWS_TYPES
             try:
                 result = self._convert_single_value(field, field_name, cleaned_value, use_dash_notation=False, index=i)
-                if result is not None:
-                    converted.append(result)
             except (ValueError, TypeError) as e:
+                if checked:
+                    raise ValueError(self._element_error(field, field_name, i, value)) from e
                 logger.warning(
                     f"Failed to convert array element '{field_name}[{i}]' with value '{cleaned_value}' "
                     f"to type '{field['type']}': {e}"
                 )
                 continue
+            if result is not None:
+                converted.append(result)
+            elif checked:
+                raise ValueError(self._element_error(field, field_name, i, value))
 
         return converted if converted else None
+
+    @classmethod
+    def _element_error(cls, field: Dict[str, Any], field_name: str, index: int, value: Any) -> str:
+        return f"'{field_name}[{index}]' could not be parsed as {cls.expected_format(field)} (value: '{value}')"
 
     @staticmethod
     def _dash_parts(input_value: Any) -> Optional[List[float]]:
