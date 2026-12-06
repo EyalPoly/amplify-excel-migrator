@@ -24,6 +24,7 @@ class AssistantTurn:
     text: str
     tool_calls: List[ToolCall]
     raw: Any = None
+    usage: Any = None
 
     def has_tool_calls(self) -> bool:
         return len(self.tool_calls) > 0
