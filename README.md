@@ -182,14 +182,28 @@ approve, or — when no default is safe, and always for a foreign key, a date or
 value. Every proposal is human-approved; termination is bounded (no agentic loop). Unresolved items —
 new entities to create in Amplify, ambiguous FKs, required fields still without a value, and
 unmapped headers — are reported for a follow-up.
+A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
+It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
+Ollama's `/v1` endpoint (override with `--model` and `--reasoning-effort`; `--reasoning-effort omit` leaves the parameter out for backends that reject it). The context size (`num_ctx`) must be baked
+into the model, because `/v1` cannot set it.
 
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
 to the output JSON under `timing`: total wall-clock split into LLM time, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
 and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
 `final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call) and failed calls. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
+
+#### Local model
+
+```bash
+ollama pull qwen3.5:4b
+scripts/make_text_only_model.sh qwen3.5:4b qwen3.5-text:4b   # optional third argument: num_ctx, default 4096
+```
+
+The script drops the vision projector (and any `DRAFT` drafter, which crashes Gemma on an 8 GB GPU) to save VRAM, and
+bakes in `num_ctx`, which `/v1` cannot set.
 
 ### Quick Start
 

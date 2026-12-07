@@ -234,6 +234,58 @@ def test_resolve_loop_maps_fk_group():
     assert len(approval.seen_value_mapping_proposals) == 1
 
 
+def _no_output_pipeline(orch, resolutions, events=None, values=("Drorr",)):
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": list(values), "count": [1] * len(values)})})
+    approval = ApprovingValueHandler()
+    fk = FakeFkResolver(resolutions)
+    sink = events.append if events is not None else lambda e: None
+    pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, sink, None, fk)
+    pipe._needs_create, pipe._needs_human = [], []
+    return pipe, wb, approval, fk
+
+
+_DROR = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
+_DRORR_NEEDS_HUMAN = [{"sheet": "Observation", "column": "reporter", "value": "Drorr"}]
+
+
+def test_fk_resolver_without_output_is_left_for_a_human():
+    orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", _DROR)])])
+    pipe, wb, approval, _ = _no_output_pipeline(orch, [None])
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_human == _DRORR_NEEDS_HUMAN
+    assert pipe._needs_create == []
+    assert approval.seen_value_mapping_proposals == []
+    assert wb.sheets()["Observation"]["reporterId"].tolist() == ["Drorr"]
+
+
+def test_fk_no_output_event_keeps_the_no_output_action():
+    events = []
+    orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", _DROR)])])
+    pipe, _, _, _ = _no_output_pipeline(orch, [None], events)
+
+    pipe._resolve_failures()
+
+    payload = next(e.payload for e in events if e.kind == "fk_resolution")
+    assert payload["action"] == "no_output"
+    assert payload["to_value"] is None
+
+
+def test_fk_no_output_is_recorded_once_across_rounds():
+    drorr = _fk_failure("reporter", "Drorr", _DROR)
+    other = _fk_failure("reporter", "Dror G", _DROR)
+    # Mapping the second value is progress, so a second round runs with "Drorr" still failing.
+    orch = FakeOrchestrator([_plan("Observation", [drorr, other]), _plan("Observation", [drorr])])
+    resolutions = [None, FkResolution("map", "Dror Gilat", 0.9, "short")]
+    pipe, _, _, fk = _no_output_pipeline(orch, resolutions, values=("Drorr", "Dror G"))
+
+    pipe._resolve_failures()
+
+    assert fk.calls == 2  # one per distinct value; "Drorr" is not asked again
+    assert pipe._needs_human == _DRORR_NEEDS_HUMAN
+
+
 def test_resolve_loop_records_create_and_stops():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["New Person"], "count": [1]})})
     candidates = [{"name": "Dror Gilat", "id": "id-1", "score": 0.3}]

@@ -4,7 +4,7 @@ scripts/eval_agent_trajectory.py so the two approaches can be compared on the sa
 Example:
     .venv/bin/python scripts/eval_pipeline.py \
         --excel "/path/to/med data 1-5000.xlsx" \
-        --sheet-as Observation --model qwen2.5-agent:7b \
+        --sheet-as Observation --model qwen3.5-text:4b \
         --answer groupId=<a group name> \
         --out scripts/pipeline_output.json
 """
@@ -14,7 +14,7 @@ import json
 import logging
 import time
 from getpass import getpass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
@@ -96,16 +96,21 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
     }
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser()
     p.add_argument("--excel", required=True)
     p.add_argument("--sheet", default=None)
     p.add_argument("--sheet-as", default="Observation")
-    p.add_argument("--model", default="qwen2.5-agent:7b")
+    p.add_argument("--model", default="qwen3.5-text:4b")
     p.add_argument("--base-url", default="http://localhost:11434/v1")
     p.add_argument("--api-key", default="ollama")
     p.add_argument("--temperature", type=float, default=0.1)
-    p.add_argument("--reasoning-effort", default=None, choices=["none", "low", "medium", "high"])
+    p.add_argument(
+        "--reasoning-effort",
+        default="none",
+        choices=["none", "low", "medium", "high", "omit"],
+        help="'none' turns thinking off; 'omit' does not send the parameter, for backends that reject it.",
+    )
     p.add_argument("--max-tokens", type=int, default=None)
     p.add_argument("--max-rounds", type=int, default=5)
     p.add_argument("--turn-delay", type=float, default=0.0)
@@ -117,7 +122,18 @@ def main() -> None:
         metavar="FIELD=VALUE",
         help="Scripted human answer for a required field the pipeline asks about (repeatable), e.g. groupId=Sharks.",
     )
-    args = p.parse_args()
+    return p
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    args = build_parser().parse_args(argv)
+    if args.reasoning_effort == "omit":
+        args.reasoning_effort = None
+    return args
+
+
+def main() -> None:
+    args = parse_args()
 
     # Before the Cognito prompt, so a bad fixture path or --answer fails before you type a password.
     ground_truth = load_ground_truth(args.ground_truth)
