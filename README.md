@@ -182,6 +182,7 @@ approve, or — when no default is safe, and always for a foreign key, a date or
 value. Every proposal is human-approved; termination is bounded (no agentic loop). Unresolved items —
 new entities to create in Amplify, ambiguous FKs, required fields still without a value, and
 unmapped headers — are reported for a follow-up.
+A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 
