@@ -410,11 +410,12 @@ class PreparationPipeline:
                 },
             )
         )
+        record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
         if res is None:
+            self._needs_human.append(record)
             return False
         if res.action == "map":
             return self._apply_fk_map(sheet_name, group, res, sheets)
-        record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
         (self._needs_create if res.action == "create" else self._needs_human).append(record)
         return False
 
