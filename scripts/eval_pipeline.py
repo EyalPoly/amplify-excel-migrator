@@ -14,7 +14,7 @@ import json
 import logging
 import time
 from getpass import getpass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
@@ -105,7 +105,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-url", default="http://localhost:11434/v1")
     p.add_argument("--api-key", default="ollama")
     p.add_argument("--temperature", type=float, default=0.1)
-    p.add_argument("--reasoning-effort", default="none", choices=["none", "low", "medium", "high"])
+    p.add_argument(
+        "--reasoning-effort",
+        default="none",
+        choices=["none", "low", "medium", "high", "omit"],
+        help="'none' turns thinking off; 'omit' does not send the parameter, for backends that reject it.",
+    )
     p.add_argument("--max-tokens", type=int, default=None)
     p.add_argument("--max-rounds", type=int, default=5)
     p.add_argument("--turn-delay", type=float, default=0.0)
@@ -120,8 +125,15 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    args = build_parser().parse_args(argv)
+    if args.reasoning_effort == "omit":
+        args.reasoning_effort = None
+    return args
+
+
 def main() -> None:
-    args = build_parser().parse_args()
+    args = parse_args()
 
     # Before the Cognito prompt, so a bad fixture path or --answer fails before you type a password.
     ground_truth = load_ground_truth(args.ground_truth)
