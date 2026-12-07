@@ -175,3 +175,17 @@ def test_hint_ignores_filler_words_and_gives_none_when_nothing_matches():
     field = _cond("NA", "ALIVE_AND_FREE", "FOUND_DEAD")
     _, provider = _resolve(field, "and F", [ASK])
     assert "share a word" not in provider.users[0]
+
+
+def test_hint_ignores_a_two_letter_abbreviation():
+    field = _cond("FACEBOOK", "FB_SHARKS_GROUP")
+    _, provider = _resolve(field, "FB", [ASK])
+    assert "share a word" not in provider.users[0]
+
+
+def test_map_to_na_is_rejected_unless_the_cell_says_so():
+    field = _cond("NA", "FACEBOOK")
+    res, _ = _resolve(field, "FB", [_map("NA"), ASK])
+    assert res.action == "ask_human"
+    res, _ = _resolve(field, "n/a", [_map("NA")])
+    assert res.to_value == "NA"

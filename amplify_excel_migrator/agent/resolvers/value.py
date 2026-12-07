@@ -14,6 +14,7 @@ from amplify_excel_migrator.schema import FieldParser
 _ACTIONS = {"map", "ask_human"}
 _NUMBER_TYPES = {"Int", "Integer", "Float"}
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_SAYS_NOT_AVAILABLE = {"na", "n/a", "none", "unknown", "-"}
 
 _SYSTEM = (
     "A value in a spreadsheet cell cannot be imported as its field's type. Your default is 'map': set "
@@ -65,7 +66,8 @@ _FILLER_WORDS = {"and", "or", "of", "na"}
 def _enum_hint(allowed: List[str], cell_text: str) -> List[str]:
     """Allowed values sharing a word with the cell. The 7B model sometimes misses 'Alive' in ALIVE_AND_FREE
     and asks a person about thousands of rows, so the match is pointed out; the model still decides."""
-    cell_words = set(re.findall(r"\w+", cell_text.casefold())) - _FILLER_WORDS
+    # An abbreviation such as 'FB' would otherwise point at FB_SHARKS_GROUP over the FACEBOOK it means.
+    cell_words = {w for w in re.findall(r"\w+", cell_text.casefold()) if len(w) > 2} - _FILLER_WORDS
     return [v for v in allowed if cell_words & (set(v.casefold().split("_")) - _FILLER_WORDS)]
 
 
@@ -159,6 +161,9 @@ class ValueResolver:
             parts = [p.strip() for p in to_value.split("-")] if in_groups else [to_value]
             if any(part not in allowed for part in parts):
                 return f"to_value must be exactly one of: {', '.join(allowed)}. If none fits, answer 'ask_human'."
+            # Mapping to NA blanks what the cell says, which only a person may decide.
+            if "NA" in parts and bad_text.strip().casefold() not in _SAYS_NOT_AVAILABLE:
+                return "NA would discard what the cell says. Pick the value it means, or answer 'ask_human'."
             return None
 
         if not self._parser.value_fits(field, to_value, in_groups=in_groups):
