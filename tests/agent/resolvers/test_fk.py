@@ -60,6 +60,7 @@ def test_map_with_unknown_to_value_retries_then_none():
 def test_no_tool_call_returns_none():
     assert FkResolver(NoCallProvider()).resolve("Observation", "reporter", "v", CANDIDATES) is None
 
+
 MAP = {"action": "map", "to_value": "Dror Gilat", "confidence": 0.7, "rationale": "typo"}
 ASK = {"action": "ask_human", "to_value": None, "confidence": 0.2, "rationale": "unclear"}
 

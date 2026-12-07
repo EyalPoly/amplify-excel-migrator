@@ -313,7 +313,7 @@ Your Excel file must follow specific formatting guidelines for sheet names, colu
 ## Advanced Features
 
 - **Foreign Key Resolution** - Automatically resolves relationships between models with pre-fetching for optimal performance
-- **Schema Introspection** - Dynamically queries your GraphQL schema to understand model structures and field types
+- **Schema Introspection** - Dynamically queries your GraphQL schema to understand model structures and field types; each type is fetched once per run, so schema changes made during a run are not picked up
 - **Configurable Batch Processing** - Tune upload performance with adjustable batch sizes (default: 20 records per batch)
 - **Progress Reporting** - Real-time batch progress with per-sheet confirmation prompts before upload
 

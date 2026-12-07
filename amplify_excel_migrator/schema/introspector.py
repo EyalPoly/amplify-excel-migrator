@@ -14,14 +14,20 @@ logger = logging.getLogger(__name__)
 class SchemaIntrospector:
     def __init__(self, client: GraphQLClient):
         self.client = client
+        self._model_structures: Dict[str, Dict[str, Any]] = {}
         self._mutation_args: Optional[Dict[str, Dict[str, str]]] = None
 
     def get_model_structure(self, model_type: str) -> Dict[str, Any]:
+        if model_type in self._model_structures:
+            return self._model_structures[model_type]
+
         query = QueryBuilder.build_introspection_query(model_type)
         response = self.client.request(query)
 
         if response and "data" in response and "__type" in response["data"]:
             type_data: Dict[str, Any] = response["data"]["__type"]
+            if type_data:
+                self._model_structures[model_type] = type_data
             return type_data
 
         return {}

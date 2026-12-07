@@ -64,6 +64,28 @@ class TestGetModelStructure:
 
         assert result == {}
 
+    def test_requests_each_model_type_once(self, introspector, mock_client):
+        mock_client.request.side_effect = [{"data": {"__type": {"name": n}}} for n in ("User", "Post")]
+
+        assert introspector.get_model_structure("User") == {"name": "User"}
+        assert introspector.get_model_structure("Post") == {"name": "Post"}
+        assert introspector.get_model_structure("User") == {"name": "User"}
+        assert mock_client.request.call_count == 2
+
+    @pytest.mark.parametrize("empty", [None, {}, {"data": {}}, {"data": {"__type": None}}])
+    def test_requests_again_after_empty_response(self, introspector, mock_client, empty):
+        mock_client.request.side_effect = [empty, {"data": {"__type": {"name": "User"}}}]
+
+        assert not introspector.get_model_structure("User")
+        assert introspector.get_model_structure("User") == {"name": "User"}
+
+    def test_requests_again_after_exception(self, introspector, mock_client):
+        mock_client.request.side_effect = [ConnectionError("down"), {"data": {"__type": {"name": "User"}}}]
+
+        with pytest.raises(ConnectionError):
+            introspector.get_model_structure("User")
+        assert introspector.get_model_structure("User") == {"name": "User"}
+
 
 class TestGetPrimaryFieldName:
     """Test get_primary_field_name method"""
