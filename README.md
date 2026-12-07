@@ -195,6 +195,16 @@ and other (the parts add up to the total), per-stage totals (inclusive of nested
 `final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call) and failed calls. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
 
+#### Local model
+
+```bash
+ollama pull qwen3.5:4b
+scripts/make_text_only_model.sh qwen3.5:4b qwen3.5-text:4b   # optional third argument: num_ctx, default 4096
+```
+
+The script drops the vision projector (and any `DRAFT` drafter, which crashes Gemma on an 8 GB GPU) to save VRAM, and
+bakes in `num_ctx`, which `/v1` cannot set.
+
 ### Quick Start
 
 ```bash
