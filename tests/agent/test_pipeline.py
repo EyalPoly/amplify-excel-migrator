@@ -1273,3 +1273,20 @@ def test_missing_required_spans_cover_resolver_and_human_answer():
     stages = _span_stages(recorder)
     assert "missing_required" in stages
     assert "missing_required/approval" in stages
+
+
+def test_value_resolution_runs_inside_a_value_timing_span():
+    recorder = TimingRecorder()
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    pipe = _value_pipeline(
+        wb,
+        _failing_then_clean(_parse_failure(("depth", "Shallow"))),
+        AnsweringHandler(answers=["3"]),
+        FakeValueResolver({"Shallow": _ask()}),
+    )
+    pipe.timing = recorder
+
+    pipe._resolve_failures()
+
+    assert "value" in _span_stages(recorder)
+    assert "value/approval" in _span_stages(recorder)

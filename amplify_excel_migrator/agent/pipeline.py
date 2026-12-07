@@ -369,7 +369,8 @@ class PreparationPipeline:
             progressed = False
             for sheet_name, group in actionable:
                 if group["kind"] == "parse":
-                    progressed |= self._resolve_value(sheet_name, group, sheets, attempted_value)
+                    with self._span("value"):
+                        progressed |= self._resolve_value(sheet_name, group, sheets, attempted_value)
                 elif group["kind"] == "fk_not_found":
                     key = (sheet_name, group["column"], str(group["value"]))
                     if key in attempted_fk:
@@ -523,7 +524,8 @@ class PreparationPipeline:
         cells: List[Any],
     ) -> bool:
         question = _bad_value_question(sheet_name, group, FieldParser.expected_format(resolver_field))
-        answer = self.approval.answer(question).strip()
+        with self._span("approval"):
+            answer = self.approval.answer(question).strip()
         self.emit(
             AgentEvent(
                 kind="human_answer",
