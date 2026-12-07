@@ -185,6 +185,9 @@ unmapped headers — are reported for a follow-up.
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
+It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
+Ollama's `/v1` endpoint (override with `--model` and `--reasoning-effort`). The context size (`num_ctx`) must be baked
+into the model, because `/v1` cannot set it.
 
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
 to the output JSON under `timing`: total wall-clock split into LLM time, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
