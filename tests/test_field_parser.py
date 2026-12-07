@@ -2,6 +2,7 @@
 
 import pytest
 import pandas as pd
+from datetime import time
 from amplify_excel_migrator.schema import FieldParser
 
 
@@ -997,3 +998,107 @@ class TestNumberRanges:
 
     def test_leaves_a_plain_decimal_in_an_int_field_truncated(self):
         assert FieldParser().parse_field_input(self.INT, "distance", "2.7", average_ranges=True) == 2
+
+
+def _f(name, type_, **kw):
+    base = {
+        "name": name,
+        "type": type_,
+        "is_required": False,
+        "is_list": False,
+        "is_scalar": True,
+        "is_id": False,
+        "is_enum": False,
+        "is_custom_type": False,
+        "inline_enum_values": [],
+    }
+    return {**base, **kw}
+
+
+COND = _f(
+    "condition",
+    "IndividualGroupCondition",
+    is_enum=True,
+    is_scalar=False,
+    inline_enum_values=["ALIVE_AND_FREE", "FOUND_DEAD"],
+)
+MEDIA = _f(
+    "mediaPlatfrom",
+    "ObservationMediaPlatfrom",
+    is_enum=True,
+    is_scalar=False,
+    inline_enum_values=["FACEBOOK", "FB_SHARKS_GROUP", "WHATSAPP"],
+)
+TIME = _f("time", "AWSTime")
+URLS = _f("mediaUrlLinks", "AWSURL", is_list=True)
+EMAIL = _f("checkedByUser", "AWSEmail")
+FLOAT = _f("temperature", "Float")
+INTS = _f("numbers", "Int", is_list=True)
+
+
+class TestValueChecks:
+    parser = FieldParser()
+
+    def test_enum_value_outside_the_list_does_not_parse(self):
+        assert self.parser.parse_field_input(COND, "condition", "Alive") is None
+
+    def test_enum_value_valid_after_normalising_still_parses(self):
+        assert self.parser.parse_field_input(MEDIA, "mediaPlatfrom", "fb sharks group") == "FB_SHARKS_GROUP"
+
+    def test_enum_without_a_value_list_is_not_checked(self):
+        assert self.parser.parse_field_input({**COND, "inline_enum_values": []}, "condition", "Alive") == "ALIVE"
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("14:30", "14:30"),
+            ("9:30", "09:30"),
+            ("14:30:15.250Z", "14:30:15.250Z"),
+            ("14:30:15+02:00", "14:30:15+02:00"),
+            (time(14, 30), "14:30:00"),
+        ],
+    )
+    def test_aws_time_accepts_appsync_formats(self, value, expected):
+        assert self.parser.parse_field_input(TIME, "time", value) == expected
+
+    @pytest.mark.parametrize("value", ["Light", "Morning", "25:00", "14h30"])
+    def test_aws_time_rejects_non_times(self, value):
+        assert self.parser.parse_field_input(TIME, "time", value) is None
+
+    def test_aws_url_needs_a_scheme(self):
+        assert (
+            self.parser.parse_field_input(_f("u", "AWSURL"), "u", "https://facebook.com/x") == "https://facebook.com/x"
+        )
+        assert self.parser.parse_field_input(_f("u", "AWSURL"), "u", "www.facebook.com/x") is None
+        assert self.parser.parse_field_input(_f("u", "AWSURL"), "u", "Whatsapp") is None
+
+    def test_aws_email_shape(self):
+        assert self.parser.parse_field_input(EMAIL, "checkedByUser", "a@b.co") == "a@b.co"
+        assert self.parser.parse_field_input(EMAIL, "checkedByUser", "Adi") is None
+        assert self.parser.parse_field_input(EMAIL, "checkedByUser", "a@b") is None
+
+    def test_bad_url_in_a_url_list_fails_the_field(self):
+        with pytest.raises(ValueError, match="Whatsapp"):
+            self.parser.parse_scalar_array(URLS, "mediaUrlLinks", "https://a.com/x; Whatsapp")
+
+    def test_bad_int_in_an_int_list_is_still_skipped(self):
+        assert self.parser.parse_scalar_array(INTS, "numbers", "1; abc; 3") == [1, 3]
+
+    def test_expected_format_lists_enum_values(self):
+        text = FieldParser.expected_format(COND)
+        assert "IndividualGroupCondition" in text and "ALIVE_AND_FREE, FOUND_DEAD" in text
+
+    def test_expected_format_names_plain_types(self):
+        assert FieldParser.expected_format(FLOAT) == "Float"
+
+    def test_value_fits_top_level(self):
+        assert self.parser.value_fits(FLOAT, "23-26") is True
+        assert self.parser.value_fits(FLOAT, "23-26°") is False
+
+    def test_value_fits_in_groups_checks_each_dash_part(self):
+        assert self.parser.value_fits(COND, "ALIVE_AND_FREE-FOUND_DEAD", in_groups=True) is True
+        assert self.parser.value_fits(COND, "ALIVE_AND_FREE-Alive", in_groups=True) is False
+
+    def test_value_fits_scalar_list(self):
+        assert self.parser.value_fits(URLS, "https://a.com/x; https://b.com/y") is True
+        assert self.parser.value_fits(URLS, "Whatsapp") is False

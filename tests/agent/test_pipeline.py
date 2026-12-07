@@ -763,6 +763,410 @@ def test_no_resolver_output_for_a_required_fk_still_asks_the_human():
     assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
 
 
+from amplify_excel_migrator.agent.resolvers.value import ValueResolution
+
+
+def _vf(name, type_, **kw):
+    return {
+        "name": name,
+        "type": type_,
+        "is_required": False,
+        "is_list": False,
+        "is_scalar": True,
+        "is_id": False,
+        "is_enum": False,
+        "is_custom_type": False,
+        "inline_enum_values": [],
+        **kw,
+    }
+
+
+VALUE_FIELDS = [
+    _vf("temperature", "Float"),
+    _vf("depth", "Float"),
+    _vf("count", "Int"),
+    _vf("individualGroups", "IndividualGroup", is_custom_type=True, is_list=True, is_scalar=False),
+]
+IG_FIELDS = [_vf("width", "Float"), _vf("count", "Int")]
+
+
+def _value_schema_provider(model=None):
+    return {"fields": IG_FIELDS if model == "IndividualGroup" else VALUE_FIELDS}
+
+
+def _parse_failure(*pairs):
+    errors = [FieldError(column=c, value=v, kind="parse", message="bad") for c, v in pairs]
+    return RecordFailure(primary_field="code", primary_field_value="a", error="e", original_row={}, field_errors=errors)
+
+
+class FakeValueResolver:
+    def __init__(self, by_value):
+        self._by_value, self.calls = by_value, []
+
+    def resolve(self, sheet_name, field, bad_value, rows):
+        self.calls.append((field, bad_value, rows))
+        return self._by_value.get(bad_value)
+
+
+def _value_pipeline(wb, orch, approval, resolver, events=None, max_failure_groups=50):
+    pipe = PreparationPipeline(
+        None,
+        orch,
+        wb,
+        approval,
+        _value_schema_provider,
+        events.append if events is not None else (lambda e: None),
+        None,
+        None,
+        value_resolver=resolver,
+        max_failure_groups=max_failure_groups,
+    )
+    pipe._needs_create, pipe._needs_human, pipe._needs_value = [], [], []
+    return pipe
+
+
+def _ask(rationale="unclear"):
+    return ValueResolution("ask_human", None, 0.9, rationale)
+
+
+def _fix(value):
+    return ValueResolution("map", value, 0.9, "unit")
+
+
+def _failing_then_clean(*failures):
+    return FakeOrchestrator([_plan("Observation", list(failures)), _plan("Observation", [])])
+
+
+def _column(wb, name):
+    return wb.sheets()["Observation"][name].tolist()
+
+
+def test_parse_group_map_is_approved_and_applied():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Temperature": ["23-26°", 20]})})
+    approval = AnsweringHandler()
+    resolver = FakeValueResolver({"23-26°": _fix("23-26")})
+    pipe = _value_pipeline(wb, _failing_then_clean(_parse_failure(("temperature", "23-26°"))), approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Temperature")[0] == "23-26"
+    assert "Replace '23-26°' with '23-26'" in approval.seen_value_mapping_proposals[0].summary
+    assert approval.seen_questions == []
+
+
+def test_rejected_map_asks_the_human_and_writes_the_answer():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Temperature": ["23-26°", 20]})})
+    approval = AnsweringHandler(answers=["24"], approve=lambda m: False)
+    resolver = FakeValueResolver({"23-26°": _fix("23-26")})
+    pipe = _value_pipeline(wb, _failing_then_clean(_parse_failure(("temperature", "23-26°"))), approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Temperature")[0] == "24"
+    assert len(approval.seen_questions) == 1 and "'temperature'" in approval.seen_questions[0]
+
+
+def test_ask_human_answer_is_written_without_a_second_approval():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    approval = AnsweringHandler(answers=["3"])
+    resolver = FakeValueResolver({"Shallow": _ask()})
+    pipe = _value_pipeline(wb, _failing_then_clean(_parse_failure(("depth", "Shallow"))), approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Depth") == ["3"]
+    assert approval.seen_value_mapping_proposals == []
+
+
+def test_no_resolver_output_asks_the_human():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    approval = AnsweringHandler(answers=["3"])
+    resolver = FakeValueResolver({})
+    pipe = _value_pipeline(wb, _failing_then_clean(_parse_failure(("depth", "Shallow"))), approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Depth") == ["3"]
+    assert len(resolver.calls) == 1
+
+
+def test_blank_answer_records_needs_value():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    approval = AnsweringHandler(answers=[""])
+    resolver = FakeValueResolver({"Shallow": _ask()})
+    pipe = _value_pipeline(
+        wb, FakeOrchestrator([_plan("Observation", [_parse_failure(("depth", "Shallow"))])]), approval, resolver
+    )
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_value == [{"sheet": "Observation", "column": "depth", "rows": 1, "reason": "no answer given"}]
+    assert _column(wb, "Depth") == ["Shallow"]
+
+
+def test_sub_field_fix_goes_to_the_bare_column():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Width": ["25/40"]})})
+    resolver = FakeValueResolver({"25/40": _fix("25-40")})
+    failure = _parse_failure(("individualGroups.width", "25/40"))
+    pipe = _value_pipeline(wb, _failing_then_clean(failure), AnsweringHandler(), resolver)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Width") == ["25-40"]
+    assert "individualGroups.width" not in wb.sheets()["Observation"].columns
+    field = resolver.calls[0][0]
+    assert field["type"] == "Float" and field["in_groups"] is True and field["name"] == "individualGroups.width"
+
+
+def test_sub_field_fix_prefers_a_dotted_column_when_present():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"individualGroups.width": ["25/40"], "Width": ["25/40"]})})
+    resolver = FakeValueResolver({"25/40": _fix("25-40")})
+    failure = _parse_failure(("individualGroups.width", "25/40"))
+    pipe = _value_pipeline(wb, _failing_then_clean(failure), AnsweringHandler(), resolver)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "individualGroups.width") == ["25-40"]
+    assert _column(wb, "Width") == ["25/40"]
+
+
+def test_unknown_field_is_recorded_without_calling_the_resolver():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["x"]})})
+    resolver = FakeValueResolver({})
+    orch = FakeOrchestrator([_plan("Observation", [_parse_failure(("nonsense", "x"))])])
+    pipe = _value_pipeline(wb, orch, AnsweringHandler(), resolver)
+
+    pipe._resolve_failures()
+
+    assert resolver.calls == []
+    assert [n["reason"] for n in pipe._needs_value] == ["no schema field matches this column"]
+
+
+def test_dotted_column_without_a_custom_type_parent_is_recorded():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["x"]})})
+    resolver = FakeValueResolver({})
+    orch = FakeOrchestrator([_plan("Observation", [_parse_failure(("depth.width", "x"))])])
+    pipe = _value_pipeline(wb, orch, AnsweringHandler(), resolver)
+
+    pipe._resolve_failures()
+
+    assert resolver.calls == []
+    assert pipe._needs_value[0]["reason"] == "no schema field matches this column"
+
+
+def test_value_missing_from_the_column_is_recorded_not_raised():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["other"]})})
+    resolver = FakeValueResolver({"Shallow": _ask()})
+    orch = FakeOrchestrator([_plan("Observation", [_parse_failure(("depth", "Shallow"))])])
+    pipe = _value_pipeline(wb, orch, AnsweringHandler(answers=["3"]), resolver)
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_value[0]["reason"] == "value not found in column"
+    assert _column(wb, "Depth") == ["other"]
+
+
+def test_cell_with_surrounding_whitespace_is_fixed():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow "]})})
+    resolver = FakeValueResolver({"Shallow": _ask()})
+    pipe = _value_pipeline(
+        wb, _failing_then_clean(_parse_failure(("depth", "Shallow"))), AnsweringHandler(answers=["3"]), resolver
+    )
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Depth") == ["3"]
+
+
+def test_same_cell_failing_under_two_fields_is_resolved_once_as_the_total():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Count": ["80+"]})})
+    resolver = FakeValueResolver({"80+": _fix("80")})
+    failure = _parse_failure(("individualGroups.count", "80+"), ("count", "80+"))
+    pipe = _value_pipeline(wb, _failing_then_clean(failure), AnsweringHandler(), resolver)
+
+    pipe._resolve_failures()
+
+    assert len(resolver.calls) == 1
+    assert resolver.calls[0][0]["name"] == "count" and resolver.calls[0][0]["in_groups"] is False
+    assert pipe._needs_value == []
+    assert _column(wb, "Count") == ["80"]
+
+
+def test_value_group_is_attempted_once_across_rounds():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"], "Temperature": ["23-26°"]})})
+    resolver = FakeValueResolver({"Shallow": _ask(), "23-26°": _fix("23-26")})
+    orch = FakeOrchestrator(
+        [
+            _plan("Observation", [_parse_failure(("depth", "Shallow")), _parse_failure(("temperature", "23-26°"))]),
+            _plan("Observation", [_parse_failure(("depth", "Shallow"))]),
+        ]
+    )
+    pipe = _value_pipeline(wb, orch, AnsweringHandler(answers=[""]), resolver)
+
+    pipe._resolve_failures()
+
+    assert [c[1] for c in resolver.calls].count("Shallow") == 1
+
+
+def test_routing_sees_groups_beyond_max_failure_groups():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"], "Temperature": ["hot"]})})
+    resolver = FakeValueResolver({"Shallow": _ask(), "hot": _ask()})
+    failures = [_parse_failure(("depth", "Shallow")), _parse_failure(("temperature", "hot"))]
+    pipe = _value_pipeline(
+        wb, _failing_then_clean(*failures), AnsweringHandler(answers=["3", "20"]), resolver, max_failure_groups=1
+    )
+
+    pipe._resolve_failures()
+
+    assert len(resolver.calls) == 2
+
+
+def test_parse_groups_are_left_alone_without_a_value_resolver():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    approval = AnsweringHandler()
+    orch = FakeOrchestrator([_plan("Observation", [_parse_failure(("depth", "Shallow"))])])
+    pipe = _value_pipeline(wb, orch, approval, None)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Depth") == ["Shallow"]
+    assert approval.seen_questions == []
+
+
+def test_value_resolution_event_is_emitted():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Temperature": ["23-26°"]})})
+    events = []
+    resolver = FakeValueResolver({"23-26°": _fix("23-26")})
+    orch = _failing_then_clean(_parse_failure(("temperature", "23-26°")))
+    pipe = _value_pipeline(wb, orch, AnsweringHandler(), resolver, events=events)
+
+    pipe._resolve_failures()
+
+    (event,) = [e.payload for e in events if e.kind == "value_resolution"]
+    assert event["action"] == "map" and event["to_value"] == "23-26"
+
+
+from amplify_excel_migrator.agent.pipeline import mismatched_columns
+from amplify_excel_migrator.schema import FieldParser
+
+import pytest
+
+
+class RecordingHeaderResolver:
+    def __init__(self, mappings):
+        self._mappings, self.calls = mappings, []
+
+    def resolve(self, sheet_name, unmatched, candidate_fields, samples):
+        self.calls.append((list(unmatched), [f["name"] for f in candidate_fields]))
+        return self._mappings
+
+
+IG_PARENT = _vf("individualGroups", "IndividualGroup", is_custom_type=True, is_list=True, is_scalar=False)
+TIME_FIELDS = [
+    _vf("time", "AWSTime"),
+    _vf(
+        "timeSpecifier",
+        "ObservationTimeSpecifier",
+        is_enum=True,
+        is_scalar=False,
+        inline_enum_values=["LIGHT", "MORNING", "NIGHT"],
+    ),
+    _vf("reporterId", "ID", is_id=True),
+]
+
+
+def _header_pipeline(wb, approval, resolver, fields_by_model):
+    return PreparationPipeline(
+        provider=None,
+        orchestrator=None,
+        workbook=wb,
+        approval_handler=approval,
+        schema_provider=lambda model=None: {"fields": fields_by_model[model]},
+        event_sink=lambda e: None,
+        header_resolver=resolver,
+        fk_resolver=None,
+    )
+
+
+def _time_pipeline(df, mappings):
+    wb = WorkbookEditor({"Observation": df})
+    approval, resolver = ApprovingHandler(), RecordingHeaderResolver(mappings)
+    return _header_pipeline(wb, approval, resolver, {"Observation": TIME_FIELDS}), wb, approval, resolver
+
+
+def test_sub_field_columns_count_as_matched():
+    unmatched, uncovered = unmatched_headers(
+        ["Stage", "Width", "Mystery"], [IG_PARENT], {"individualGroups": ["stage", "width"]}
+    )
+    assert unmatched == ["Mystery"]
+    assert uncovered == []
+
+
+def test_dotted_sub_field_column_counts_as_matched():
+    unmatched, _ = unmatched_headers(["individualGroups.width"], [IG_PARENT], {"individualGroups": ["stage", "width"]})
+    assert unmatched == []
+
+
+def test_custom_type_field_is_never_a_rename_target():
+    _, uncovered = unmatched_headers(["Mystery"], [IG_PARENT, _vf("notes", "String")])
+    assert uncovered == ["notes"]
+
+
+def test_name_match_with_daypart_values_is_offered_for_renaming():
+    df = pd.DataFrame({"Time": ["Light", "Morning", "Night"]})
+    pipe, wb, approval, resolver = _time_pipeline(df, [HeaderMapping("Time", "timeSpecifier", 0.9, "dayparts")])
+
+    pipe._reconcile_headers()
+
+    assert "Time" in resolver.calls[0][0]
+    assert "timeSpecifier" in resolver.calls[0][1] and "time" in resolver.calls[0][1]
+    assert "timeSpecifier" in wb.sheets()["Observation"].columns
+
+
+def test_clean_name_match_is_not_offered():
+    pipe, _, _, resolver = _time_pipeline(pd.DataFrame({"Time": ["14:30", "09:00"]}), [])
+
+    pipe._reconcile_headers()
+
+    assert resolver.calls == []
+
+
+def test_fk_name_match_is_never_content_checked():
+    pipe, _, _, resolver = _time_pipeline(pd.DataFrame({"Reporter": ["Dror Gilat"]}), [])
+
+    pipe._reconcile_headers()
+
+    assert all("Reporter" not in unmatched for unmatched, _ in resolver.calls)
+
+
+def test_all_empty_name_matched_column_is_not_flagged():
+    assert mismatched_columns(pd.DataFrame({"Time": [None, None]}), TIME_FIELDS, FieldParser()) == {}
+
+
+@pytest.mark.parametrize("target", ["time", None])
+def test_mismatched_column_mapped_back_or_to_nothing_is_kept(target):
+    df = pd.DataFrame({"Time": ["Light", "Morning", "Night"]})
+    pipe, wb, approval, _ = _time_pipeline(df, [HeaderMapping("Time", target, 0.5, "keep")])
+
+    unresolved = pipe._reconcile_headers()
+
+    assert approval.seen_rename_proposals == []
+    assert "Time" in wb.sheets()["Observation"].columns
+    assert unresolved == []
+
+
+def test_reconcile_asks_the_schema_for_custom_type_sub_fields():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Stage": ["Adult"]})})
+    resolver = RecordingHeaderResolver([])
+    stage = _vf("stage", "IndividualGroupStage", is_enum=True)
+    pipe = _header_pipeline(wb, ApprovingHandler(), resolver, {"Observation": [IG_PARENT], "IndividualGroup": [stage]})
+
+    unresolved = pipe._reconcile_headers()
+
+    assert resolver.calls == []
+    assert unresolved == []
+
+
 def _timed_pipeline(wb, orch, recorder, header_resolver=None, fk_resolver=None, approval=None):
     return PreparationPipeline(
         None,
@@ -869,3 +1273,20 @@ def test_missing_required_spans_cover_resolver_and_human_answer():
     stages = _span_stages(recorder)
     assert "missing_required" in stages
     assert "missing_required/approval" in stages
+
+
+def test_value_resolution_runs_inside_a_value_timing_span():
+    recorder = TimingRecorder()
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    pipe = _value_pipeline(
+        wb,
+        _failing_then_clean(_parse_failure(("depth", "Shallow"))),
+        AnsweringHandler(answers=["3"]),
+        FakeValueResolver({"Shallow": _ask()}),
+    )
+    pipe.timing = recorder
+
+    pipe._resolve_failures()
+
+    assert "value" in _span_stages(recorder)
+    assert "value/approval" in _span_stages(recorder)

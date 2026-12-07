@@ -179,9 +179,14 @@ sequence and calls the LLM only for the decisions no rule can make: mapping mess
 schema fields, resolving foreign-key values that match no existing record, and filling required
 fields that have no data. For a required field, the model either proposes a safe default for you to
 approve, or — when no default is safe, and always for a foreign key, a date or time, and a number such as a count — the pipeline asks you for the
-value. Every proposal is human-approved; termination is bounded (no agentic loop). Unresolved items —
-new entities to create in Amplify, ambiguous FKs, required fields still without a value, and
-unmapped headers — are reported for a follow-up.
+value. The model also maps each distinct bad cell value (an enum value such as `Alive`, a number such as
+`23-26°`, a malformed time or URL) to one the parser accepts, but only by re-expressing what the cell already
+says: it never produces a number or date the cell doesn't contain, and never clears a cell. A value with no
+valid reading, or any value with a unit or word in a number cell, is asked of you instead. A column whose name
+matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for
+renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
+Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
+an answer, and unmapped headers — are reported for a follow-up.
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
@@ -276,6 +281,7 @@ Admin Password: ********
 ### Data Processing & Conversion
 - **Automatic type parsing** - Smart field type detection for all GraphQL types including scalars, enums, and custom types
 - **Custom types and enums** - Full support for Amplify custom types with automatic conversion
+- **Value checks in the dry run** - Enum values and `AWSTime`/`AWSURL`/`AWSEmail` formats are checked before upload, so a bad value fails the dry run (including plain `migrate`) instead of the upload
 - **Duplicate detection** - Automatically skips existing records to prevent duplicates
 - **Foreign key resolution** - Automatic relationship handling with pre-fetching for performance
 

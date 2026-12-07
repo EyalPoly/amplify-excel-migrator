@@ -1,6 +1,7 @@
 """Deterministic driver: reconcile headers, then resolve FK and missing-required failures via
 single-shot LLM resolvers, with a human approving every proposal. No agentic loop."""
 
+import sys
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
@@ -19,6 +20,7 @@ from amplify_excel_migrator.agent.timing import TimingRecorder
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.data.transformer import DataTransformer
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
+from amplify_excel_migrator.schema import FieldParser
 
 
 def fk_workbook_column(df: Any, group_column: str, bad_value: Any) -> Optional[str]:
@@ -34,17 +36,24 @@ def fk_workbook_column(df: Any, group_column: str, bad_value: Any) -> Optional[s
     return None
 
 
-def unmatched_headers(columns: List[str], fields: List[Dict[str, Any]]) -> Tuple[List[str], List[str]]:
+def unmatched_headers(
+    columns: List[str], fields: List[Dict[str, Any]], sub_fields: Optional[Dict[str, List[str]]] = None
+) -> Tuple[List[str], List[str]]:
     """Split columns into those the transformer already matches to a schema field and those it does not.
 
     The transformer matches a column when its camelCase form equals a field name, OR (for is_id
     foreign-key fields like 'reporterId') when the camelCase form equals the field name minus 'Id' —
-    so a 'Reporter' column resolves 'reporterId' with no rename. `uncovered` returns the field names
-    left unmatched, offered to the resolver as rename targets."""
+    so a 'Reporter' column resolves 'reporterId' with no rename. A column that is a sub-field of a
+    custom-type field ('Stage', or 'individualGroups.stage') is matched too, because the transformer builds
+    the custom type from such columns. `uncovered` returns the field names left unmatched, offered to the
+    resolver as rename targets; a custom-type field is never one, since renaming onto it makes every row
+    fail with "can't be imported as one cell"."""
     field_names = {f["name"] for f in fields}
     id_field_by_stripped = {
         f["name"][:-2]: f["name"] for f in fields if f.get("is_id") and f["name"].endswith("Id") and len(f["name"]) > 2
     }
+    sub_field_names = {name for names in (sub_fields or {}).values() for name in names}
+    dotted_columns = {f"{parent}.{name}" for parent, names in (sub_fields or {}).items() for name in names}
 
     covered_field_names: set = set()
     unmatched: List[str] = []
@@ -54,10 +63,33 @@ def unmatched_headers(columns: List[str], fields: List[Dict[str, Any]]) -> Tuple
             covered_field_names.add(camel)
         elif camel in id_field_by_stripped:
             covered_field_names.add(id_field_by_stripped[camel])
+        elif camel in sub_field_names or col in dotted_columns:
+            continue
         else:
             unmatched.append(col)
-    uncovered = [f["name"] for f in fields if f["name"] not in covered_field_names]
+    uncovered = [f["name"] for f in fields if f["name"] not in covered_field_names and not f.get("is_custom_type")]
     return unmatched, uncovered
+
+
+def mismatched_columns(
+    df: Any, fields: List[Dict[str, Any]], field_parser: FieldParser, sample_size: int = 20
+) -> Dict[str, str]:
+    """Columns that match a field by name but whose values mostly don't fit it ('Time' holding 'Light').
+
+    Foreign keys are skipped: their cells are names, which can't be judged against an id."""
+    field_by_name = {f["name"]: f for f in fields if not f.get("is_id") and not f.get("is_custom_type")}
+    mismatched: Dict[str, str] = {}
+    for col in df.columns:
+        matched = field_by_name.get(DataTransformer.to_camel_case(str(col)))
+        if matched is None:
+            continue
+        values = [v for v in df[col].dropna().unique().tolist() if str(v).strip()][:sample_size]
+        if not values:
+            continue
+        failing = sum(1 for v in values if not field_parser.value_fits(matched, v))
+        if failing * 2 > len(values):
+            mismatched[str(col)] = matched["name"]
+    return mismatched
 
 
 def field_for_failure_column(column: str, fields: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -78,6 +110,27 @@ def workbook_column_for(df: Any, column: str) -> Optional[str]:
         if DataTransformer.to_camel_case(str(col)) == column:
             return str(col)
     return None
+
+
+def sub_field_workbook_column(df: Any, parent: str, sub_field: str) -> Optional[str]:
+    """The column a custom-type sub-field is read from: the dotted `parent.sub` one if present (the transformer
+    then ignores bare columns), else the bare column whose camelCase is the sub-field name."""
+    dotted = f"{parent}.{sub_field}"
+    if dotted in df.columns:
+        return dotted
+    return workbook_column_for(df, sub_field)
+
+
+def _matching_cells(df: Any, column: str, value: Any) -> List[Any]:
+    """The distinct raw cells the failure `value` was reported for; the transformer reports the cleaned cell."""
+    cells = []
+    for cell in df[column].dropna().unique().tolist():
+        try:
+            if bool(cell == value) or bool(FieldParser.clean_input(cell) == value):
+                cells.append(cell)
+        except (TypeError, ValueError):
+            continue
+    return cells
 
 
 @dataclass
@@ -114,6 +167,13 @@ def _missing_value_question(sheet_name: str, group: Dict[str, Any], schema_field
     )
 
 
+def _bad_value_question(sheet_name: str, group: Dict[str, Any], expected: str) -> str:
+    return (
+        f"Sheet '{sheet_name}': the value {str(group['value'])!r} in '{group['column']}' ({group['count']} row(s)) "
+        f"is not a valid {expected}. What value should replace it? Leave blank to keep it as is."
+    )
+
+
 class PreparationPipeline:
     def __init__(
         self,
@@ -126,6 +186,7 @@ class PreparationPipeline:
         header_resolver: Any,
         fk_resolver: Any,
         missing_required_resolver: Any = None,
+        value_resolver: Any = None,
         max_rounds: int = 5,
         max_failure_groups: int = 50,
         timing: Optional[TimingRecorder] = None,
@@ -139,12 +200,14 @@ class PreparationPipeline:
         self.header_resolver = header_resolver
         self.fk_resolver = fk_resolver
         self.missing_required_resolver = missing_required_resolver
+        self.value_resolver = value_resolver
         self.max_rounds = max_rounds
         self.max_failure_groups = max_failure_groups
         self.timing = timing
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
+        self._field_parser = FieldParser()
 
     def _span(self, name: str) -> ContextManager[Any]:
         return self.timing.stage(name) if self.timing else nullcontext()
@@ -198,7 +261,14 @@ class PreparationPipeline:
         unresolved: List[Dict[str, Any]] = []
         for sheet_name, df in self.workbook.sheets().items():
             fields = self._fields_for(sheet_name)
-            headers, uncovered = unmatched_headers(list(df.columns), fields)
+            sub_fields = {
+                f["name"]: [sf["name"] for sf in self._fields_for(f["type"])] for f in fields if f.get("is_custom_type")
+            }
+            headers, uncovered = unmatched_headers(list(df.columns), fields, sub_fields)
+            mismatched = mismatched_columns(df, fields, self._field_parser)
+            for column, matched_field in mismatched.items():
+                headers.append(column)
+                uncovered.append(matched_field)
             if not headers:
                 continue
             candidate_fields = [
@@ -218,10 +288,14 @@ class PreparationPipeline:
             # Only an uncovered field is a legal target: a covered one is already fed by some column
             # (possibly via Id-stripping, e.g. 'Reporter' -> reporterId), so renaming onto it would
             # leave two columns writing the same field.
-            rename_targets = set(uncovered)
+            # A mismatched column's own field is no target for another column: that column would still
+            # be feeding it.
+            rename_targets = set(uncovered) - set(mismatched.values())
             seen_targets: set = set()
             valid: List[ColumnRename] = []
             for m in mappings:
+                if m.header in mismatched and m.field in (None, mismatched[m.header]):
+                    continue
                 if m.field is None or m.field not in rename_targets or m.field in seen_targets:
                     unresolved.append({"sheet": sheet_name, "header": m.header, "samples": samples.get(m.header, [])})
                     continue
@@ -256,6 +330,7 @@ class PreparationPipeline:
     def _resolve_failures(self) -> None:
         attempted_fk: set = set()
         attempted_missing: set = set()
+        attempted_value: set = set()
         prev_total: Optional[int] = None
         prev_picture: frozenset = frozenset()
         for _ in range(self.max_rounds):
@@ -266,7 +341,9 @@ class PreparationPipeline:
             failure_keys: List[Tuple[Any, ...]] = []
             actionable: List[Tuple[str, Dict[str, Any]]] = []
             for sheet in plan.sheets:
-                summary = summarize_failures(sheet.parsing_failures, self.max_failure_groups)
+                # Routing needs every group: asked-and-blank ones would otherwise keep their slots in a capped
+                # list and hide the rest. The cap only limits the final report.
+                summary = summarize_failures(sheet.parsing_failures, sys.maxsize)
                 total += summary["total_failed_rows"]
                 for group in summary["groups"]:
                     failure_keys.append(
@@ -286,9 +363,15 @@ class PreparationPipeline:
                 return
             prev_total, prev_picture = total, picture
 
+            # A cell that fails as the top-level `count` and as `individualGroups.count` is resolved once, as the
+            # total, so the top-level group goes first whatever order the failures came in.
+            actionable.sort(key=lambda item: item[1]["kind"] == "parse" and "." in str(item[1]["column"]))
             progressed = False
             for sheet_name, group in actionable:
-                if group["kind"] == "fk_not_found":
+                if group["kind"] == "parse":
+                    with self._span("value"):
+                        progressed |= self._resolve_value(sheet_name, group, sheets, attempted_value)
+                elif group["kind"] == "fk_not_found":
                     key = (sheet_name, group["column"], str(group["value"]))
                     if key in attempted_fk:
                         # An applied map removes the failure, so meeting the same key again means it was
@@ -309,6 +392,8 @@ class PreparationPipeline:
     def _is_actionable(self, group: Dict[str, Any]) -> bool:
         if group["kind"] == "fk_not_found":
             return bool(group["closest_existing"])
+        if group["kind"] == "parse":
+            return self.value_resolver is not None
         return group["kind"] == "missing_required" and self.missing_required_resolver is not None
 
     def _resolve_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
@@ -359,6 +444,103 @@ class PreparationPipeline:
         with self._span("approval"):
             result = self.approval.review_value_mappings(ValueMappingProposal(summary=summary, mappings=[mapping]))
         return bool(result.is_approved(mapping.id))
+
+    def _value_schema_field(self, sheet_name: str, column: str) -> Optional[Dict[str, Any]]:
+        fields = self._fields_for(sheet_name)
+        parent_name, _, sub_name = column.partition(".")
+        if not sub_name:
+            return field_for_failure_column(column, fields)
+        parent = field_for_failure_column(parent_name, fields)
+        if parent is None or not parent.get("is_custom_type"):
+            return None
+        sub_field = next((f for f in self._fields_for(parent["type"]) if f["name"] == sub_name), None)
+        return None if sub_field is None else {**sub_field, "in_groups": bool(parent.get("is_list"))}
+
+    def _resolve_value(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], attempted: set) -> bool:
+        column = group["column"]
+        schema_field = self._value_schema_field(sheet_name, column)
+        if schema_field is None:
+            self._record_needs_value(sheet_name, group, "no schema field matches this column")
+            return False
+        df = sheets[sheet_name]
+        parent_name, _, sub_name = column.partition(".")
+        workbook_column = (
+            sub_field_workbook_column(df, parent_name, sub_name) if sub_name else workbook_column_for(df, column)
+        )
+        if workbook_column is None:
+            self._record_needs_value(sheet_name, group, "no workbook column holds this value")
+            return False
+        key = (sheet_name, workbook_column, str(group["value"]))
+        if key in attempted:
+            # An applied fix removes the failure, so meeting the key again means it was rejected, left blank,
+            # or the same cell already failed under another field; asking again would only repeat the question.
+            return False
+        attempted.add(key)
+        cells = _matching_cells(df, workbook_column, group["value"])
+        if not cells:
+            self._record_needs_value(sheet_name, group, "value not found in column")
+            return False
+
+        resolver_field = {**schema_field, "name": column, "in_groups": bool(schema_field.get("in_groups"))}
+        res = self.value_resolver.resolve(sheet_name, resolver_field, group["value"], group["count"])
+        self.emit(
+            AgentEvent(
+                kind="value_resolution",
+                payload={
+                    "sheet": sheet_name,
+                    "column": column,
+                    "field": schema_field["name"],
+                    "value": group["value"],
+                    "action": res.action if res else "no_output",
+                    "to_value": res.to_value if res else None,
+                    "rationale": res.rationale if res else "",
+                },
+            )
+        )
+        if res is not None and res.action == "map":
+            mapping = ValueMapping(
+                id=_mapping_id(sheet_name, workbook_column, group["value"], res.to_value),
+                sheet_name=sheet_name,
+                column=workbook_column,
+                from_value=group["value"],
+                to_value=res.to_value,
+                rationale=res.rationale,
+            )
+            summary = (
+                f"Replace {group['value']!r} with {res.to_value!r} in {sheet_name}.{workbook_column} "
+                f"({group['count']} row(s))"
+            )
+            if self._approve_mapping(mapping, summary):
+                self._write_cells(sheet_name, workbook_column, cells, res.to_value)
+                return True
+        return self._ask_for_value(sheet_name, group, resolver_field, workbook_column, cells)
+
+    def _ask_for_value(
+        self,
+        sheet_name: str,
+        group: Dict[str, Any],
+        resolver_field: Dict[str, Any],
+        workbook_column: str,
+        cells: List[Any],
+    ) -> bool:
+        question = _bad_value_question(sheet_name, group, FieldParser.expected_format(resolver_field))
+        with self._span("approval"):
+            answer = self.approval.answer(question).strip()
+        self.emit(
+            AgentEvent(
+                kind="human_answer",
+                payload={"sheet": sheet_name, "column": group["column"], "question": question, "answer": answer},
+            )
+        )
+        if not answer:
+            self._record_needs_value(sheet_name, group, "no answer given")
+            return False
+        self._write_cells(sheet_name, workbook_column, cells, answer)
+        return True
+
+    def _write_cells(self, sheet_name: str, column: str, cells: List[Any], value: Any) -> None:
+        for cell in cells:
+            self.workbook.apply_value_mapping(sheet_name, column, cell, value)
 
     def _resolve_missing_required(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
         schema_field = field_for_failure_column(group["column"], self._fields_for(sheet_name))
@@ -440,6 +622,7 @@ class PreparationPipeline:
             self.workbook.apply_value_mapping(sheet_name, column, None, value)
 
     def _record_needs_value(self, sheet_name: str, group: Dict[str, Any], reason: str) -> None:
-        self._needs_value.append(
-            {"sheet": sheet_name, "column": group["column"], "rows": group["count"], "reason": reason}
-        )
+        record = {"sheet": sheet_name, "column": group["column"], "rows": group["count"], "reason": reason}
+        # A group with no schema field is met again every round; one entry is enough for the report.
+        if record not in self._needs_value:
+            self._needs_value.append(record)

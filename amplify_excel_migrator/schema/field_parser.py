@@ -2,11 +2,32 @@ from typing import Dict, Any, Collection, List, Optional
 import logging
 import math
 import pandas as pd
+import re
 import unicodedata
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, time
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+CHECKED_AWS_TYPES = frozenset({"AWSTime", "AWSURL", "AWSEmail"})
+
+_AWS_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$")
+_AWS_URL = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://\S+$")
+_AWS_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+@dataclass
+class SubFieldError:
+    sub_field: str
+    value: Any
+    message: str
+
+
+class CustomTypeParseError(ValueError):
+    def __init__(self, errors: List[SubFieldError]):
+        self.errors = errors
+        super().__init__(" | ".join(e.message for e in errors))
 
 
 class FieldParser:
@@ -173,7 +194,9 @@ class FieldParser:
 
         field_values, max_count = self._collect_custom_type_fields_values(row, custom_type_fields)
         if max_count > 1:
-            max_count = self._divide_totals(custom_type_fields, custom_type_name, field_values, max_count, total_fields)
+            max_count = self._divide_totals(
+                row, custom_type_fields, custom_type_name, field_values, max_count, total_fields
+            )
 
         custom_type_objects = self._build_custom_type_objects(
             row, custom_type_fields, custom_type_name, field_values, max_count, fill_unknown
@@ -209,6 +232,7 @@ class FieldParser:
 
     def _divide_totals(
         self,
+        row: pd.Series,
         custom_type_fields: list,
         custom_type_name: str,
         field_values: Dict[str, list],
@@ -220,14 +244,19 @@ class FieldParser:
         A total smaller than the group count can't give every group a member, so the groups are merged
         into one with mean values. Returns the resulting group count.
         """
-        totals = {
-            field["name"]: self._parse_group_value(field, field_values[field["name"]][0])
-            for field in custom_type_fields
-            if field["name"] in total_fields
-            and field["type"] in ("Int", "Integer")
-            and len(field_values[field["name"]]) == 1
-            and field_values[field["name"]][0] is not None
-        }
+        totals = {}
+        for field in custom_type_fields:
+            name = field["name"]
+            if (
+                name in total_fields
+                and field["type"] in ("Int", "Integer")
+                and len(field_values[name]) == 1
+                and field_values[name][0] is not None
+            ):
+                try:
+                    totals[name] = self._parse_group_value(field, field_values[name][0])
+                except ValueError as e:
+                    raise CustomTypeParseError([SubFieldError(name, row[name], str(e))]) from e
         if not totals:
             return group_count
 
@@ -274,7 +303,9 @@ class FieldParser:
     def _parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
         parsed_value = self.parse_field_input(field, field["name"], value, average_ranges=average_ranges)
         if parsed_value is None:
-            raise ValueError(f"'{field['name']}' could not be parsed as {field['type']} (value: '{value}')")
+            raise ValueError(
+                f"'{field['name']}' could not be parsed as {self.expected_format(field)} (value: '{value}')"
+            )
         return parsed_value
 
     @staticmethod
@@ -302,6 +333,7 @@ class FieldParser:
         fill_unknown: bool = False,
     ) -> list:
         custom_type_objects = []
+        sub_field_errors: Dict[str, SubFieldError] = {}
 
         for i in range(max_count):
             obj = {}
@@ -329,10 +361,18 @@ class FieldParser:
                     else:
                         continue
 
-                obj[custom_field_name] = self._parse_group_value(custom_field, value)
+                try:
+                    obj[custom_field_name] = self._parse_group_value(custom_field, value)
+                except ValueError as e:
+                    sub_field_errors.setdefault(
+                        custom_field_name, SubFieldError(custom_field_name, row[custom_field_name], str(e))
+                    )
 
             if obj:
                 custom_type_objects.append(obj)
+
+        if sub_field_errors:
+            raise CustomTypeParseError(list(sub_field_errors.values()))
 
         return custom_type_objects
 
@@ -370,13 +410,53 @@ class FieldParser:
                 logger.error(f"Invalid Boolean value for {context}: {input_value}")
                 return None
         elif field.get("is_enum", False):
-            return str(input_value).strip().replace(" ", "_").upper()
+            enum_value = str(input_value).strip().replace(" ", "_").upper()
+            allowed = field.get("inline_enum_values")
+            return enum_value if not allowed or enum_value in allowed else None
         elif field["type"] == "AWSDate":
             return self.parse_date(input_value)
         elif field["type"] == "AWSDateTime":
             return self.parse_datetime(input_value)
+        elif field["type"] == "AWSTime":
+            return self._parse_aws_time(input_value)
+        elif field["type"] in CHECKED_AWS_TYPES:
+            pattern = _AWS_URL if field["type"] == "AWSURL" else _AWS_EMAIL
+            text = str(input_value).strip()
+            return text if pattern.match(text) else None
         else:
             return str(input_value).strip()
+
+    @staticmethod
+    def _parse_aws_time(input_value: Any) -> Optional[str]:
+        text = input_value.strftime("%H:%M:%S") if isinstance(input_value, time) else str(input_value).strip()
+        if re.match(r"^\d:", text):
+            text = "0" + text
+        return text if _AWS_TIME.match(text) else None
+
+    @staticmethod
+    def expected_format(field: Dict[str, Any]) -> str:
+        field_type = field["type"]
+        values = field.get("inline_enum_values")
+        if field.get("is_enum") and values:
+            return f"{field_type} (one of {', '.join(values)})"
+        return {
+            "AWSTime": "AWSTime (hh:mm[:ss[.sss]], optional Z or ±hh:mm)",
+            "AWSURL": "AWSURL (scheme://…)",
+            "AWSEmail": "AWSEmail (name@domain.tld)",
+        }.get(field_type, str(field_type))
+
+    def value_fits(self, field: Dict[str, Any], value: Any, in_groups: bool = False) -> bool:
+        """Whether the transformer would read this cell value for the field without a parse failure."""
+        field_name = field.get("name", "")
+        if field.get("is_list") and field.get("is_scalar"):
+            try:
+                return self.parse_scalar_array(field, field_name, value) is not None
+            except ValueError:
+                return False
+        if in_groups and isinstance(value, str) and "-" in value:
+            parts = [p.strip() for p in value.split("-") if p.strip()]
+            return all(self.parse_field_input(field, field_name, self.clean_input(p)) is not None for p in parts)
+        return self.parse_field_input(field, field_name, self.clean_input(value)) is not None
 
     def parse_field_input(
         self, field: Dict[str, Any], field_name: str, input_value: Any, average_ranges: bool = False
@@ -442,18 +522,27 @@ class FieldParser:
             if not cleaned_value or (isinstance(cleaned_value, str) and not cleaned_value.strip()):
                 continue
 
+            checked = field["type"] in CHECKED_AWS_TYPES
             try:
                 result = self._convert_single_value(field, field_name, cleaned_value, use_dash_notation=False, index=i)
-                if result is not None:
-                    converted.append(result)
             except (ValueError, TypeError) as e:
+                if checked:
+                    raise ValueError(self._element_error(field, field_name, i, value)) from e
                 logger.warning(
                     f"Failed to convert array element '{field_name}[{i}]' with value '{cleaned_value}' "
                     f"to type '{field['type']}': {e}"
                 )
                 continue
+            if result is not None:
+                converted.append(result)
+            elif checked:
+                raise ValueError(self._element_error(field, field_name, i, value))
 
         return converted if converted else None
+
+    @classmethod
+    def _element_error(cls, field: Dict[str, Any], field_name: str, index: int, value: Any) -> str:
+        return f"'{field_name}[{index}]' could not be parsed as {cls.expected_format(field)} (value: '{value}')"
 
     @staticmethod
     def _dash_parts(input_value: Any) -> Optional[List[float]]:

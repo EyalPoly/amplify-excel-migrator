@@ -1482,3 +1482,85 @@ class TestNumberRangesPerField:
             {"count": 2, "tagged": 2, "width": 40.0},
             {"count": 1, "tagged": 2, "width": 60.0},
         ]
+
+
+from amplify_excel_migrator.data.transformer import RowParseError
+
+
+def _sub(name, type_, **kw):
+    return {
+        "name": name,
+        "type": type_,
+        "is_required": False,
+        "is_list": False,
+        "is_scalar": True,
+        "is_id": False,
+        "is_enum": False,
+        "is_custom_type": False,
+        "inline_enum_values": [],
+        **kw,
+    }
+
+
+IG = {
+    "name": "individualGroups",
+    "type": "IndividualGroup",
+    "is_custom_type": True,
+    "is_list": True,
+    "is_required": False,
+    "is_id": False,
+    "is_scalar": False,
+    "is_enum": False,
+    "custom_type_fields": [
+        _sub("width", "Float"),
+        _sub(
+            "condition",
+            "IndividualGroupCondition",
+            is_enum=True,
+            is_scalar=False,
+            inline_enum_values=["ALIVE_AND_FREE", "FOUND_DEAD"],
+        ),
+    ],
+}
+
+
+class TestStructuredValueErrors:
+    def _errors(self, row, fields=(IG,)):
+        with pytest.raises(RowParseError) as exc:
+            DataTransformer(FieldParser()).transform_row_to_record(row, {"fields": list(fields)}, {})
+        return exc.value.field_errors
+
+    def test_bad_sub_field_is_reported_under_its_dotted_name(self):
+        [fe] = self._errors({"width": "25/40", "condition": "ALIVE_AND_FREE"})
+        assert (fe.column, fe.value, fe.kind) == ("individualGroups.width", "25/40", "parse")
+
+    def test_dash_split_cell_is_reported_whole(self):
+        [fe] = self._errors({"condition": "ALIVE_AND_FREE-Alive"})
+        assert (fe.column, fe.value) == ("individualGroups.condition", "ALIVE_AND_FREE-Alive")
+
+    def test_each_bad_sub_field_gets_its_own_error(self):
+        errors = self._errors({"width": "25/40", "condition": "Alive"})
+        assert {(e.column, e.value) for e in errors} == {
+            ("individualGroups.width", "25/40"),
+            ("individualGroups.condition", "Alive"),
+        }
+
+    def test_other_custom_type_errors_stay_unstructured(self):
+        [fe] = self._errors({"individualGroups": "one cell"})
+        assert (fe.column, fe.value, fe.kind) == ("individualGroups", None, "other")
+
+    def test_bad_url_in_a_list_field_fails_the_row_with_the_whole_cell(self):
+        urls = _sub("mediaUrlLinks", "AWSURL", is_list=True)
+        [fe] = self._errors({"mediaUrlLinks": "https://a.com/x; Whatsapp"}, fields=(urls,))
+        assert (fe.column, fe.value, fe.kind) == ("mediaUrlLinks", "https://a.com/x; Whatsapp", "parse")
+
+    def test_enum_parse_message_lists_allowed_values(self):
+        cond = _sub(
+            "condition",
+            "IndividualGroupCondition",
+            is_enum=True,
+            is_scalar=False,
+            inline_enum_values=["ALIVE_AND_FREE", "FOUND_DEAD"],
+        )
+        [fe] = self._errors({"condition": "Alive"}, fields=(cond,))
+        assert fe.kind == "parse" and "ALIVE_AND_FREE" in fe.message and "'Alive'" in fe.message

@@ -70,3 +70,28 @@ def test_pipeline_score_reports_needs_value_and_missing_required_counts():
     assert result["needs_value"] == report.needs_value
     assert result["counts"]["missing_required_resolutions"] == 1
     assert result["counts"]["human_answers"] == 1
+
+
+from amplify_excel_migrator.agent.models import ValueMapping, ValueMappingProposal  # noqa: E402
+
+
+def test_enum_mapping_on_a_bare_sub_field_column_is_judged_against_its_enum():
+    reviewer = DiscerningReviewer({"condition": {"ALIVE_AND_FREE"}}, GroundTruth({}))
+    bad = ValueMapping(
+        id="a", sheet_name="Observation", column="Condition", from_value="Alive", to_value="ALIVE", rationale=""
+    )
+    good = ValueMapping(
+        id="b",
+        sheet_name="Observation",
+        column="Condition",
+        from_value="Alive",
+        to_value="ALIVE_AND_FREE",
+        rationale="",
+    )
+    result = reviewer.review_value_mappings(ValueMappingProposal(summary="s", mappings=[bad, good]))
+    assert result.rejected_ids == ["a"] and result.approved_ids == ["b"]
+
+
+def test_pipeline_score_counts_value_resolutions():
+    events = [{"kind": "value_resolution", "payload": {}}, {"kind": "report", "payload": {}}]
+    assert score(events, PipelineReport())["counts"]["value_resolutions"] == 1

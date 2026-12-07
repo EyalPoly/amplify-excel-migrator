@@ -23,6 +23,7 @@ from amplify_excel_migrator.agent.pipeline import PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
+from amplify_excel_migrator.agent.resolvers.value import ValueResolver
 from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
@@ -84,6 +85,7 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
             "rename_batches": kinds.count("rename_proposal"),
             "value_mapping_batches": kinds.count("value_mapping_proposal"),
             "missing_required_resolutions": kinds.count("missing_required_resolution"),
+            "value_resolutions": kinds.count("value_resolution"),
             "human_answers": kinds.count("human_answer"),
             "dry_runs": kinds.count("dry_run"),
             "upload_attempts": kinds.count("upload_result"),
@@ -200,6 +202,7 @@ def main() -> None:
         header_resolver=HeaderResolver(provider),
         fk_resolver=FkResolver(provider),
         missing_required_resolver=MissingRequiredResolver(provider),
+        value_resolver=ValueResolver(provider),
         max_rounds=args.max_rounds,
         timing=recorder,
     )
