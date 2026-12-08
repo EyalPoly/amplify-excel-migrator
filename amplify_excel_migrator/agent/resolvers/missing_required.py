@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
-from amplify_excel_migrator.agent.resolvers.base import structured_call
+from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
 
 _ACTIONS = {"default", "ask_human"}
 
@@ -75,8 +75,9 @@ def _prompt(sheet_name: str, field: Dict[str, Any], samples: List[Dict[str, Any]
 
 
 class MissingRequiredResolver:
-    def __init__(self, provider: LLMProvider):
+    def __init__(self, provider: LLMProvider, max_tokens: int = RESOLVER_MAX_TOKENS):
         self._provider = provider
+        self._max_tokens = max_tokens
 
     def resolve(
         self,
@@ -94,7 +95,14 @@ class MissingRequiredResolver:
                 return "On 'default', value must be the value to write into the empty cells."
             return None
 
-        args = structured_call(self._provider, _SYSTEM, _prompt(sheet_name, field, samples), _TOOL, validate=validate)
+        args = structured_call(
+            self._provider,
+            _SYSTEM,
+            _prompt(sheet_name, field, samples),
+            _TOOL,
+            validate=validate,
+            max_tokens=self._max_tokens,
+        )
         if args is None:
             return None
         action = args["action"]

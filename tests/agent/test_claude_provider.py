@@ -1,5 +1,9 @@
 from unittest.mock import MagicMock
+
+import pytest
+
 from amplify_excel_migrator.agent.llm.base import (
+    OUTPUT_LIMIT,
     ToolSpec,
     ToolCall,
     UserMessage,
@@ -104,3 +108,27 @@ def test_temperature_forwarded_only_when_set():
     # 0.0 is a meaningful value (deterministic) and must be forwarded despite being falsy.
     ClaudeProvider(client=client, model="claude-opus-4-8", temperature=0.0).generate("s", [UserMessage("x")], [])
     assert client.messages.create.call_args.kwargs["temperature"] == 0.0
+
+
+@pytest.mark.parametrize("limit, sent", [(600, 4000), (8000, 8000), (None, 16000)])
+def test_output_limit_leaves_room_for_thinking(limit, sent):
+    client = MagicMock()
+    client.messages.create.return_value = MagicMock(content=[_block("text", text="ok")])
+
+    token = OUTPUT_LIMIT.set(limit)
+    try:
+        ClaudeProvider(client=client).generate("s", [UserMessage("x")], [])
+    finally:
+        OUTPUT_LIMIT.reset(token)
+
+    assert client.messages.create.call_args.kwargs["max_tokens"] == sent
+
+
+@pytest.mark.parametrize("stop_reason, truncated", [("max_tokens", True), ("tool_use", False)])
+def test_cut_off_answer_is_flagged(stop_reason, truncated):
+    client = MagicMock()
+    client.messages.create.return_value = MagicMock(content=[], stop_reason=stop_reason)
+
+    turn = ClaudeProvider(client=client).generate("s", [UserMessage("x")], [])
+
+    assert turn.truncated is truncated

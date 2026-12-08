@@ -1,6 +1,10 @@
 import json
 from unittest.mock import MagicMock
+
+import pytest
+
 from amplify_excel_migrator.agent.llm.base import (
+    OUTPUT_LIMIT,
     ToolSpec,
     ToolCall,
     UserMessage,
@@ -228,3 +232,44 @@ def test_empty_text_assistant_message_sends_empty_string_not_null():
     sent = client.chat.completions.create.call_args.kwargs["messages"]
     assert sent[1]["role"] == "assistant"
     assert sent[1]["content"] == ""
+
+
+def test_output_limit_overrides_the_provider_limit_only_while_set():
+    client = MagicMock()
+    client.chat.completions.create.return_value = _completion("ok")
+    provider = OpenAICompatibleProvider(client=client, model="m")
+
+    token = OUTPUT_LIMIT.set(600)
+    try:
+        provider.generate("s", [UserMessage("x")], [])
+    finally:
+        OUTPUT_LIMIT.reset(token)
+    assert client.chat.completions.create.call_args.kwargs["max_tokens"] == 600
+
+    provider.generate("s", [UserMessage("x")], [])
+    assert client.chat.completions.create.call_args.kwargs["max_tokens"] == 16000
+
+
+@pytest.mark.parametrize("finish_reason, truncated", [("length", True), ("stop", False), ("tool_calls", False)])
+def test_cut_off_answer_is_flagged(finish_reason, truncated):
+    client = MagicMock()
+    response = _completion("ok")
+    response.choices[0].finish_reason = finish_reason
+    client.chat.completions.create.return_value = response
+
+    turn = OpenAICompatibleProvider(client=client, model="m").generate("s", [UserMessage("x")], [])
+
+    assert turn.truncated is truncated
+
+
+@pytest.mark.parametrize("arguments", ['{"action": "ma', '"map"', "[]"])
+def test_unreadable_tool_arguments_count_as_no_tool_call(arguments):
+    call = _api_tool_call("c1", "submit", {})
+    call.function.arguments = arguments
+    client = MagicMock()
+    client.chat.completions.create.return_value = _completion("", [call])
+    spec = ToolSpec("submit", "S", {"type": "object", "properties": {}})
+
+    turn = OpenAICompatibleProvider(client=client, model="m").generate("s", [UserMessage("x")], [spec])
+
+    assert turn.tool_calls == []

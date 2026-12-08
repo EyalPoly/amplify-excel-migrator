@@ -309,3 +309,15 @@ def test_summary_reports_calls_and_answer_tokens_per_stage():
     assert "mean answer 5 tok" in text
     assert "Retry reasons:" in text and "value: 2x cut off" in text
     assert "first prompt" in text
+
+
+def test_timed_provider_records_a_cut_off():
+    class CutOff(LLMProvider):
+        def generate(self, system, messages, tools):
+            return AssistantTurn(text="", tool_calls=[], truncated=True)
+
+    rec, clock = _recorder()
+    TimedProvider(CutOff(), rec).generate("s", [UserMessage(content="x")], [])
+    TimedProvider(FakeInner(clock), rec).generate("s", [UserMessage(content="x")], [])
+
+    assert [r["truncated"] for r in _llm_records(rec)] == [True, False]

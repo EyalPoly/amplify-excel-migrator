@@ -47,6 +47,7 @@ class TimingRecorder:
         retry_reason: Optional[str],
         tool_calls: int,
         error: bool = False,
+        truncated: bool = False,
     ) -> None:
         self.records.append(
             {
@@ -60,6 +61,7 @@ class TimingRecorder:
                 "retry_reason": retry_reason,
                 "tool_calls": tool_calls,
                 "error": error,
+                "truncated": truncated,
             }
         )
 
@@ -99,6 +101,7 @@ class TimedProvider(LLMProvider):
                 retry_reason=RETRY_REASON.get(),
                 tool_calls=len(turn.tool_calls) if turn else 0,
                 error=turn is None,
+                truncated=turn.truncated if turn else False,
             )
 
 

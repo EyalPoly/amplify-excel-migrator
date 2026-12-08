@@ -2,8 +2,19 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
-from amplify_excel_migrator.agent.llm.base import RETRY_REASON, AssistantTurn, ToolCall, ToolSpec
-from amplify_excel_migrator.agent.resolvers.base import structured_call
+from amplify_excel_migrator.agent.llm.base import (
+    OUTPUT_LIMIT,
+    RETRY_REASON,
+    AssistantTurn,
+    ToolCall,
+    ToolSpec,
+    UserMessage,
+)
+from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
+from amplify_excel_migrator.agent.resolvers.fk import FkResolver
+from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
+from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
+from amplify_excel_migrator.agent.resolvers.value import ValueResolver
 
 _TOOL = ToolSpec(name="submit", description="", input_schema={"type": "object"})
 
@@ -90,3 +101,77 @@ def test_retry_reason_is_reset_when_the_provider_raises():
     with pytest.raises(RuntimeError):
         structured_call(Failing(), "sys", "user", _TOOL)
     assert RETRY_REASON.get() is None
+
+
+class CallRecorder:
+    def __init__(self, turns):
+        self._turns = list(turns)
+        self.messages, self.reasons, self.limits = [], [], []
+
+    def generate(self, system, messages, tools):
+        self.messages.append(list(messages))
+        self.reasons.append(RETRY_REASON.get())
+        self.limits.append(OUTPUT_LIMIT.get())
+        return self._turns.pop(0)
+
+
+def _cut_off_turn():
+    turn = _turn_with({"x": 1})
+    turn.truncated = True
+    return turn
+
+
+def test_cut_off_answer_is_retried_from_scratch():
+    provider = CallRecorder([_cut_off_turn(), _turn_with({"x": 2})])
+
+    assert structured_call(provider, "sys", "user", _TOOL) == {"x": 2}
+    assert provider.messages[1] == [UserMessage(content="user")]
+    assert provider.reasons[1] == "cut off"
+
+
+def test_cut_off_after_another_retry_drops_the_history_too():
+    provider = CallRecorder([_empty_turn(), _cut_off_turn(), _turn_with({"x": 2})])
+
+    structured_call(provider, "sys", "user", _TOOL, max_retries=2)
+
+    assert provider.messages[2] == [UserMessage(content="user")]
+
+
+def test_two_cut_offs_return_none():
+    provider = CallRecorder([_cut_off_turn(), _cut_off_turn()])
+    assert structured_call(provider, "sys", "user", _TOOL) is None
+
+
+def test_other_retries_keep_history():
+    provider = CallRecorder([_empty_turn(), _turn_with({"x": 1})])
+    structured_call(provider, "sys", "user", _TOOL)
+    assert len(provider.messages[1]) == 3
+
+
+def test_limit_is_set_during_the_call_and_reset_after():
+    provider = CallRecorder([_turn_with({"x": 1}), _turn_with({"x": 1})])
+
+    structured_call(provider, "sys", "user", _TOOL)
+    structured_call(provider, "sys", "user", _TOOL, max_tokens=900)
+
+    assert provider.limits == [RESOLVER_MAX_TOKENS, 900] == [600, 900]
+    assert OUTPUT_LIMIT.get() is None
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda p, **kw: HeaderResolver(p, **kw).resolve("S", ["By"], [{"name": "byUserId"}], {}),
+        lambda p, **kw: FkResolver(p, **kw).resolve("S", "reporter", "v", [{"name": "n", "id": "1"}]),
+        lambda p, **kw: ValueResolver(p, **kw).resolve("S", {"name": "d", "type": "Float"}, "??", 1),
+        lambda p, **kw: MissingRequiredResolver(p, **kw).resolve("S", {"name": "n", "type": "String"}, []),
+    ],
+    ids=["header", "fk", "value", "missing_required"],
+)
+def test_every_resolver_caps_its_answers(ask):
+    provider = CallRecorder([_empty_turn()] * 4)
+
+    ask(provider)
+    ask(provider, max_tokens=900)
+
+    assert provider.limits == [600, 600, 900, 900]

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
-from amplify_excel_migrator.agent.resolvers.base import structured_call
+from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
 from amplify_excel_migrator.schema import FieldParser
 
 _ACTIONS = {"map", "ask_human"}
@@ -111,8 +111,14 @@ def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, ex
 
 
 class ValueResolver:
-    def __init__(self, provider: LLMProvider, field_parser: Optional[FieldParser] = None):
+    def __init__(
+        self,
+        provider: LLMProvider,
+        field_parser: Optional[FieldParser] = None,
+        max_tokens: int = RESOLVER_MAX_TOKENS,
+    ):
         self._provider = provider
+        self._max_tokens = max_tokens
         self._parser = field_parser or FieldParser()
 
     def resolve(self, sheet_name: str, field: Dict[str, Any], bad_value: Any, rows: int) -> Optional[ValueResolution]:
@@ -139,7 +145,12 @@ class ValueResolver:
             return self._check_value(field, bad_text, to_value, expected, in_groups)
 
         args = structured_call(
-            self._provider, _SYSTEM, _prompt(sheet_name, field, bad_text, rows, expected), _TOOL, validate=validate
+            self._provider,
+            _SYSTEM,
+            _prompt(sheet_name, field, bad_text, rows, expected),
+            _TOOL,
+            validate=validate,
+            max_tokens=self._max_tokens,
         )
         if args is None:
             return None

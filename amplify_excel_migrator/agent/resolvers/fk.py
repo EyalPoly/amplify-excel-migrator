@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
-from amplify_excel_migrator.agent.resolvers.base import structured_call
+from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
 
 _ACTIONS = {"map", "create", "ask_human"}
 
@@ -38,8 +38,9 @@ class FkResolution:
 
 
 class FkResolver:
-    def __init__(self, provider: LLMProvider):
+    def __init__(self, provider: LLMProvider, max_tokens: int = RESOLVER_MAX_TOKENS):
         self._provider = provider
+        self._max_tokens = max_tokens
         self._resolutions: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], FkResolution] = {}
 
     def resolve(
@@ -70,7 +71,7 @@ class FkResolver:
                 return "On 'map', to_value must be exactly one of the candidate names."
             return None
 
-        args = structured_call(self._provider, _SYSTEM, user, _TOOL, validate=validate)
+        args = structured_call(self._provider, _SYSTEM, user, _TOOL, validate=validate, max_tokens=self._max_tokens)
         if args is None:
             return None
         resolution = FkResolution(
