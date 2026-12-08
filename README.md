@@ -188,6 +188,7 @@ renaming (here to `timeSpecifier`). Every proposal is human-approved; terminatio
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
+The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
@@ -312,7 +313,7 @@ Your Excel file must follow specific formatting guidelines for sheet names, colu
 ## Advanced Features
 
 - **Foreign Key Resolution** - Automatically resolves relationships between models with pre-fetching for optimal performance
-- **Schema Introspection** - Dynamically queries your GraphQL schema to understand model structures and field types
+- **Schema Introspection** - Dynamically queries your GraphQL schema to understand model structures and field types; each type is fetched once per run, so schema changes made during a run are not picked up
 - **Configurable Batch Processing** - Tune upload performance with adjustable batch sizes (default: 20 records per batch)
 - **Progress Reporting** - Real-time batch progress with per-sheet confirmation prompts before upload
 

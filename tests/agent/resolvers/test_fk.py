@@ -1,3 +1,5 @@
+import pytest
+
 from amplify_excel_migrator.agent.llm.base import AssistantTurn, ToolCall
 from amplify_excel_migrator.agent.resolvers.fk import FkResolution, FkResolver
 
@@ -57,3 +59,57 @@ def test_map_with_unknown_to_value_retries_then_none():
 
 def test_no_tool_call_returns_none():
     assert FkResolver(NoCallProvider()).resolve("Observation", "reporter", "v", CANDIDATES) is None
+
+
+MAP = {"action": "map", "to_value": "Dror Gilat", "confidence": 0.7, "rationale": "typo"}
+ASK = {"action": "ask_human", "to_value": None, "confidence": 0.2, "rationale": "unclear"}
+
+
+def test_repeat_question_calls_model_once_across_sheets_and_columns():
+    provider = SequenceProvider([MAP])
+    resolver = FkResolver(provider)
+    reordered = [{**c, "score": 0.1} for c in reversed(CANDIDATES)]
+
+    first = resolver.resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES)
+    second = resolver.resolve("Sighting", "photographer", "Drorr Gilat", reordered)
+
+    assert first == second == FkResolution(action="map", to_value="Dror Gilat", confidence=0.7, rationale="typo")
+    assert provider.calls == 1
+
+
+@pytest.mark.parametrize(
+    "value, candidates",
+    [
+        ("Dror Gila", CANDIDATES),
+        ("Drorr Gilat", CANDIDATES[:1]),
+        ("Drorr Gilat", [{**CANDIDATES[0], "id": "id-9"}, CANDIDATES[1]]),
+        ("Drorr Gilat", [{**CANDIDATES[0], "name": "Dror G"}, CANDIDATES[1]]),
+    ],
+)
+def test_different_value_or_candidates_asks_again(value, candidates):
+    provider = SequenceProvider([ASK, ASK])
+    resolver = FkResolver(provider)
+
+    resolver.resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES)
+    resolver.resolve("Observation", "reporter", value, candidates)
+
+    assert provider.calls == 2
+
+
+def test_values_of_different_types_are_different_questions():
+    provider = SequenceProvider([ASK, ASK])
+    resolver = FkResolver(provider)
+
+    resolver.resolve("Observation", "reporter", 1, CANDIDATES)
+    resolver.resolve("Observation", "reporter", "1", CANDIDATES)
+
+    assert provider.calls == 2
+
+
+def test_failed_answer_is_asked_again():
+    provider = SequenceProvider([None, None, MAP])  # the first resolve uses its retry too
+    resolver = FkResolver(provider)
+
+    assert resolver.resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES) is None
+    assert resolver.resolve("Observation", "photographer", "Drorr Gilat", CANDIDATES).action == "map"
+    assert provider.calls == 3

@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
 from amplify_excel_migrator.agent.resolvers.base import structured_call
@@ -44,6 +44,7 @@ class FkResolution:
 class FkResolver:
     def __init__(self, provider: LLMProvider):
         self._provider = provider
+        self._resolutions: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], FkResolution] = {}
 
     def resolve(
         self,
@@ -52,6 +53,14 @@ class FkResolver:
         bad_value: Any,
         closest_existing: List[Dict[str, Any]],
     ) -> Optional[FkResolution]:
+        # sheet, column and score are left out so columns that ask the same question share one answer
+        key = (
+            json.dumps(bad_value, default=str),
+            frozenset((c["name"], c["id"]) for c in closest_existing),
+        )
+        if key in self._resolutions:
+            return self._resolutions[key]
+
         names = {c["name"] for c in closest_existing}
         user = json.dumps(
             {"sheet": sheet_name, "column": column, "value": bad_value, "candidates": closest_existing},
@@ -68,9 +77,11 @@ class FkResolver:
         args = structured_call(self._provider, _SYSTEM, user, _TOOL, validate=validate)
         if args is None:
             return None
-        return FkResolution(
+        resolution = FkResolution(
             action=args["action"],
             to_value=args.get("to_value"),
             confidence=float(args.get("confidence", 0.0)),
             rationale=str(args.get("rationale", "")),
         )
+        self._resolutions[key] = resolution
+        return resolution
