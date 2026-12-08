@@ -754,7 +754,7 @@ def test_no_resolver_output_for_a_required_fk_still_asks_the_human():
     assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
 
 
-from amplify_excel_migrator.agent.resolvers.value import ValueResolution
+from amplify_excel_migrator.agent.resolvers.value import ValueResolution, ValueResolver
 
 
 def _vf(name, type_, **kw):
@@ -1333,3 +1333,21 @@ def test_missing_value_question_gives_no_reason():
         "Sheet 'Observation': required field 'count' is empty in 2 row(s) and has no safe default. "
         "It is of type Int. What value should fill it?"
     ]
+
+
+def test_number_cell_with_a_unit_is_recorded_as_ask_human():
+    class ExplodingProvider:
+        def generate(self, system, messages, tools):
+            raise AssertionError("the model must not be called")
+
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Temperature": ["23C"]})})
+    events = []
+    approval = AnsweringHandler(answers=["23"])
+    orch = _failing_then_clean(_parse_failure(("temperature", "23C")))
+    pipe = _value_pipeline(wb, orch, approval, ValueResolver(ExplodingProvider()), events=events)
+
+    pipe._resolve_failures()
+
+    (event,) = [e.payload for e in events if e.kind == "value_resolution"]
+    assert event["action"] == "ask_human"
+    assert len(approval.seen_questions) == 1

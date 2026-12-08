@@ -117,6 +117,9 @@ class ValueResolver:
 
     def resolve(self, sheet_name: str, field: Dict[str, Any], bad_value: Any, rows: int) -> Optional[ValueResolution]:
         bad_text = str(bad_value)
+        # A word or unit means only a person can confirm the number it stands for, so no model answer could be used.
+        if field.get("type") in _NUMBER_TYPES and any(ch.isalpha() for ch in bad_text):
+            return ValueResolution("ask_human", None)
         expected = FieldParser.expected_format(field)
         in_groups = bool(field.get("in_groups"))
 
@@ -129,8 +132,8 @@ class ValueResolver:
             if to_value is None or not to_value.strip():
                 return (
                     "On 'map', to_value must be one corrected value written as text (a range stays text like '23-26'). "
+                    "If you cannot give one, answer 'ask_human'."
                 )
-                "If you cannot give one, answer 'ask_human'."
             if to_value == bad_text:
                 return "to_value is the same as the cell value. Give a corrected value, or answer 'ask_human'."
             return self._check_value(field, bad_text, to_value, expected, in_groups)
@@ -163,9 +166,4 @@ class ValueResolver:
             return f"'{to_value}' is not a valid {expected}. Give a valid value from the cell, or answer 'ask_human'."
         if not _numbers(to_value) <= _numbers_in_cell(bad_text):
             return "to_value contains a number that is not in the cell. Never invent numbers; answer 'ask_human'."
-        if field.get("type") in _NUMBER_TYPES and any(ch.isalpha() for ch in bad_text):
-            return (
-                "The cell has a word or unit, so only a human can confirm the number it stands for. "
-                "Answer 'ask_human'."
-            )
         return None
