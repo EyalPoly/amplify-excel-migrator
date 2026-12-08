@@ -1,8 +1,11 @@
 """Tests for DataTransformer class"""
 
+from collections import Counter
+
 import pytest
 from unittest.mock import MagicMock
 import pandas as pd
+from amplify_excel_migrator.data import transformer as transformer_module
 from amplify_excel_migrator.data.transformer import DataTransformer, FieldParseError
 from amplify_excel_migrator.migration.models import FieldError
 from amplify_excel_migrator.schema import FieldParser
@@ -292,7 +295,7 @@ class TestTransformRowToRecord:
             ]
         }
 
-        def parse_side_effect(row, field, cache, group_totals=None):
+        def parse_side_effect(row, field, cache, group_totals=None, links=None):
             if field["name"] == "depth":
                 raise ValueError("'depth' could not be parsed as Float (value: 'bad')")
             if field["name"] == "temperature":
@@ -374,7 +377,7 @@ class TestTransformRowToRecord:
         """The loop must not stop at the first failing field."""
         call_order = []
 
-        def parse_side_effect(row, field, cache, group_totals=None):
+        def parse_side_effect(row, field, cache, group_totals=None, links=None):
             call_order.append(field["name"])
             if field["name"] == "depth":
                 raise ValueError("bad depth")
@@ -515,7 +518,7 @@ class TestTransformRowToRecord:
             ]
         }
 
-        def raise_on_bad(row, field, cache, group_totals=None):
+        def raise_on_bad(row, field, cache, group_totals=None, links=None):
             if field["name"] in ("depth", "temperature"):
                 raise ValueError(f"'{field['name']}' could not be parsed as Float (value: 'bad')")
             return row.get(field["name"])
@@ -1564,3 +1567,82 @@ class TestStructuredValueErrors:
         )
         [fe] = self._errors({"condition": "Alive"}, fields=(cond,))
         assert fe.kind == "parse" and "ALIVE_AND_FREE" in fe.message and "'Alive'" in fe.message
+
+
+FK_FIELD = {"name": "photographerId", "is_id": True, "related_model": "Photographer"}
+
+
+def _fk_cache(*names):
+    return {"Photographer": {"lookup": {name: f"id-{i}" for i, name in enumerate(names)}}}
+
+
+@pytest.mark.parametrize(
+    "names, cell, expected_id, linked_to",
+    [
+        (["meron Segev"], "meron Segev", "id-0", None),
+        (["meron Segev"], "Meron Segev", "id-0", "meron Segev"),
+        (["Meron Segev"], "meron   segev", "id-0", "Meron Segev"),
+        (["‏Meron Segev"], "meron segev", "id-0", "‏Meron Segev"),
+        (["Meron Segev", "meron Segev"], "meron Segev", "id-1", None),
+        (["Meron Segev"], "Meron\xa0Segev", "id-0", "Meron Segev"),
+        (["Meron Segev"], "meron\t\nsegev", "id-0", "Meron Segev"),
+    ],
+)
+def test_fk_matching(names, cell, expected_id, linked_to):
+    links = []
+    assert DataTransformer._resolve_foreign_key(FK_FIELD, cell, _fk_cache(*names), links) == expected_id
+    assert links == ([] if linked_to is None else [("photographer", cell, linked_to)])
+
+
+@pytest.mark.parametrize(
+    "names, cell",
+    [
+        (["Meron Segev", "meron Segev"], "MERON SEGEV"),
+        (["Meron Segev"], "MeronSegev"),
+        (["Meron Segev"], "Dana Levi"),
+        (["‏"], ""),
+        (["‏"], "   "),
+    ],
+)
+def test_fk_not_matched(names, cell):
+    links = []
+    with pytest.raises(FieldParseError) as error:
+        DataTransformer._resolve_foreign_key(FK_FIELD, cell, _fk_cache(*names), links)
+    assert error.value.kind == "fk_not_found"
+    assert links == []
+
+
+def test_record_names_are_normalized_once_per_lookup(monkeypatch):
+    calls = []
+    original = transformer_module.normalize_name
+
+    def counting(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(transformer_module, "normalize_name", counting)
+    cache = _fk_cache("Meron Segev", "Dana Levi", "Dror Gilat")
+
+    for _ in range(10):
+        DataTransformer._resolve_foreign_key(FK_FIELD, "meron segev", cache)
+
+    assert len(calls) == 13
+
+
+def test_links_count_only_rows_that_became_records():
+    df = pd.DataFrame({"photographer": ["meron segev"] * 3, "count": [1, 2, None]})
+    scalar = {"is_list": False, "is_scalar": True, "is_required": True, "is_enum": False}
+    parsed_model = {
+        "fields": [
+            {**scalar, **FK_FIELD, "type": "ID"},
+            {**scalar, "name": "count", "type": "Int", "is_id": False},
+        ]
+    }
+    fk_links = Counter()
+
+    records, _, failed = DataTransformer(FieldParser()).transform_rows_to_records(
+        df, parsed_model, "count", _fk_cache("Meron Segev"), fk_links=fk_links
+    )
+
+    assert (len(records), len(failed)) == (2, 1)
+    assert fk_links == Counter({("photographer", "meron segev", "Meron Segev"): 2})

@@ -2,6 +2,5 @@
 
 from .excel_reader import ExcelReader, InMemoryExcelReader
 from .transformer import DataTransformer
-from .validator import RecordValidator
 
-__all__ = ["ExcelReader", "InMemoryExcelReader", "DataTransformer", "RecordValidator"]
+__all__ = ["ExcelReader", "InMemoryExcelReader", "DataTransformer"]

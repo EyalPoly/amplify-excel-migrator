@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections import Counter
 from typing import Dict, Any, Optional, List, Set, Tuple
 
 import pandas as pd
@@ -36,6 +37,10 @@ class RowParseError(ValueError):
         super().__init__(" | ".join(fe.message for fe in field_errors))
 
 
+def normalize_name(value: Any) -> str:
+    return " ".join(str(FieldParser.clean_input(value)).split()).casefold()
+
+
 class DataTransformer:
     def __init__(
         self,
@@ -54,8 +59,12 @@ class DataTransformer:
         primary_field: str,
         fk_lookup_cache: Dict[str, Dict[str, Any]],
         record_rows: Optional[List[Tuple[Dict, Dict]]] = None,
+        fk_links: Optional[Counter] = None,
     ) -> Tuple[List[Dict], Dict[str, Dict], List[Dict]]:
-        """`record_rows`, if given, collects each record with the row it came from."""
+        """
+        `record_rows`, if given, collects each record with the row it came from.
+        `fk_links`, if given, counts records per (column, cell value, differently spelled record name).
+        """
         records = []
         row_dict_by_primary = {}
         failed_rows = []
@@ -66,9 +75,12 @@ class DataTransformer:
             primary_field_value = row_dict.get(primary_field, f"Row {row_count}")
 
             try:
-                record = self.transform_row_to_record(row_dict, parsed_model_structure, fk_lookup_cache)
+                links: List[Tuple[str, str, str]] = []
+                record = self.transform_row_to_record(row_dict, parsed_model_structure, fk_lookup_cache, links)
                 if record:
                     records.append(record)
+                    if fk_links is not None:
+                        fk_links.update(links)
                     if record_rows is not None:
                         record_rows.append((record, row_dict.copy()))
                     # Key by the parsed value (not the raw one) so upload-failure lookups,
@@ -100,6 +112,7 @@ class DataTransformer:
         row_dict: Dict,
         parsed_model_structure: Dict[str, Any],
         fk_lookup_cache: Dict[str, Dict[str, Any]],
+        links: Optional[List[Tuple[str, str, str]]] = None,
     ) -> Optional[Dict]:
         model_record = {}
         field_errors: List[FieldError] = []
@@ -107,7 +120,7 @@ class DataTransformer:
 
         for field in parsed_model_structure["fields"]:
             try:
-                input_value = self.parse_input(row_dict, field, fk_lookup_cache, group_totals)
+                input_value = self.parse_input(row_dict, field, fk_lookup_cache, group_totals, links)
                 if input_value is not None:
                     model_record[field["name"]] = input_value
             except FieldParseError as e:
@@ -153,6 +166,7 @@ class DataTransformer:
         field: Dict[str, Any],
         fk_lookup_cache: Dict[str, Dict[str, Any]],
         group_totals: Optional[Set[str]] = None,
+        links: Optional[List[Tuple[str, str, str]]] = None,
     ) -> Any:
         field_name = field["name"][:-2] if field["is_id"] else field["name"]
 
@@ -192,7 +206,7 @@ class DataTransformer:
         value = self.field_parser.clean_input(row_dict[field_name])
 
         if field["is_id"]:
-            return self._resolve_foreign_key(field, value, fk_lookup_cache)
+            return self._resolve_foreign_key(field, value, fk_lookup_cache, links)
         elif field["is_list"] and field["is_scalar"]:
             try:
                 return self.field_parser.parse_scalar_array(field, field_name, row_dict[field_name])
@@ -256,7 +270,10 @@ class DataTransformer:
 
     @staticmethod
     def _resolve_foreign_key(
-        field: Dict[str, Any], value: Any, fk_lookup_cache: Dict[str, Dict[str, Any]]
+        field: Dict[str, Any],
+        value: Any,
+        fk_lookup_cache: Dict[str, Dict[str, Any]],
+        links: Optional[List[Tuple[str, str, str]]] = None,
     ) -> Optional[str]:
         related_model = DataTransformer._get_related_model(field)
         column_name = field["name"][:-2] if field["name"].endswith("Id") else field["name"]
@@ -264,6 +281,13 @@ class DataTransformer:
         if related_model in fk_lookup_cache:
             lookup_dict: Dict[str, str] = fk_lookup_cache[related_model]["lookup"]
             record_id = lookup_dict.get(str(value))
+
+            if not record_id:
+                record_name = DataTransformer._differently_spelled_name(value, fk_lookup_cache[related_model])
+                if record_name is not None:
+                    record_id = lookup_dict[record_name]
+                    if links is not None:
+                        links.append((column_name, str(value), record_name))
 
             if record_id:
                 return record_id
@@ -281,6 +305,20 @@ class DataTransformer:
                 )
         else:
             raise ValueError(f"No pre-fetched data for '{column_name}'")
+
+    @staticmethod
+    def _differently_spelled_name(value: Any, related: Dict[str, Any]) -> Optional[str]:
+        """The only record name equal to `value` apart from case, spacing and invisible characters."""
+        # Kept with the lookup so the record names are not normalized again for every missed cell.
+        if "normalized" not in related:
+            index: Dict[str, List[str]] = {}
+            for name in related["lookup"]:
+                index.setdefault(normalize_name(name), []).append(name)
+            related["normalized"] = index
+
+        key = normalize_name(value)
+        names = related["normalized"].get(key, [])
+        return names[0] if key and len(names) == 1 else None
 
     @staticmethod
     def to_camel_case(s: str) -> str:
