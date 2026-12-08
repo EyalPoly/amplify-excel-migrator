@@ -204,6 +204,8 @@ A foreign-key value the model produces no answer for is listed with the ones nee
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
+`--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.
+`scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
 Ollama's `/v1` endpoint (override with `--model` and `--reasoning-effort`; `--reasoning-effort omit` leaves the parameter out for backends that reject it). The context size (`num_ctx`) must be baked
 into the model, because `/v1` cannot set it.

@@ -30,7 +30,7 @@ The reference lists every model, field name, type, required (`!`) flag, enum val
 - Column name is the relationship name **without** the `Id` suffix: `reporter`, not `reporterId` (both are accepted, but no-`Id` is preferred and is what `export-schema` emits).
 - The cell value is the related record's **primary/identifying field value** (e.g. `reporter_1`), **NOT** the Amplify UUID. The tool resolves it via a lookup cache.
 - The referenced record **must already exist in the backend** (the tool pre-fetches FK lookups from Amplify, not from sibling sheets). Migrate parent models in a separate run first: all sheets are resolved before any is uploaded, so sheet order does not help.
-- An unknown FK value always fails the row. A blank required FK fails too, unless `default_fk_values` is configured (see below).
+- An unknown FK value fails the row. The one exception: a value differing from exactly one record only in capitals, spacing or invisible characters is linked to it, and listed before the upload question. A blank required FK fails too, unless `default_fk_values` is configured (see below).
 - Soft-deleted records are not matched.
 
 **MECO team permissions:**
