@@ -133,6 +133,8 @@ The tool automatically converts common naming conventions:
 - Empty `photographer` is OK if field is optional
 
 **Validation:**
+- **FK value differs only in capitals, spacing or invisible characters:** If exactly one record matches, the value is linked to it. The linked values are listed before the upload question. A case-sensitive code such as `ab1` is linked to `AB1` if that is the only match, so read the list
+- **Two or more records match that way:** The record fails, as for a value that doesn't exist (an exact match still wins)
 - **FK value doesn't exist:** Record is skipped and recorded as a failure
 - **No pre-fetched data for FK:** All records with that FK are skipped
 - **Required FK field is blank:** Record fails unless a `default_fk_values` fallback is configured (see [Handling Missing Data](#handling-missing-data))

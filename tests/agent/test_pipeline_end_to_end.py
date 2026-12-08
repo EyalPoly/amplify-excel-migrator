@@ -124,3 +124,45 @@ def test_required_fields_are_filled_chained_into_fk_resolution_and_uploaded():
     sheet = wb.sheets()["Observation"]
     assert sheet["group"].tolist() == ["Sharks", "Sharks"]
     assert sheet["Count"].tolist() == [3, "1"]
+
+
+def _run_with_group(group, events, handler):
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "count": [1], "group": [group]})})
+    uploader = MagicMock()
+    uploader.upload_records.return_value = (1, 0, [])
+    PreparationPipeline(
+        provider=None,
+        orchestrator=_orchestrator(wb, uploader),
+        workbook=wb,
+        approval_handler=handler,
+        schema_provider=lambda model=None: {"fields": FIELDS},
+        event_sink=events.append,
+        header_resolver=NoHeaderResolver(),
+        fk_resolver=ScriptedFkResolver({}),
+    ).run()
+
+
+def test_linked_values_are_reported_once_before_upload():
+    events = []
+    kinds_at_review = []
+
+    class RecordingHandler(ApproveAllHandler):
+        def review_upload(self, ready):
+            kinds_at_review.extend(e.kind for e in events)
+            return super().review_upload(ready)
+
+    _run_with_group("sharks", events, RecordingHandler(answers=[]))
+
+    [reported] = [e for e in events if e.kind == "fk_links"]
+    assert reported.payload == {
+        "sheets": {"Observation": [{"column": "group", "value": "sharks", "record_name": "Sharks", "rows": 1}]}
+    }
+    assert "fk_links" in kinds_at_review
+
+
+def test_no_fk_links_event_when_every_value_is_spelled_as_stored():
+    events = []
+
+    _run_with_group("Sharks", events, ApproveAllHandler(answers=[]))
+
+    assert "fk_links" not in [e.kind for e in events]

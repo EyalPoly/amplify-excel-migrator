@@ -121,6 +121,12 @@ amplify-migrator migrate
 
 You'll only be prompted for your password (for security, passwords are never cached).
 
+A foreign-key value that differs from exactly one existing record only in capitals, spacing or invisible characters
+(`meron  segev` for `Meron Segev`) is linked to that record. Before the upload question for a sheet, every such pair
+is listed with its row count (`photographer: 'meron segev' → 'Meron Segev' (12 rows)`). If two or more records match,
+the row fails as before. Matching cannot be turned off, so read the list: a case-sensitive code such as `ab1` is linked
+to `AB1` if that is the only match.
+
 ### Programmatic API (advanced)
 
 The migration core is also usable as a library. `MigrationOrchestrator.build_plan()` returns an
@@ -187,6 +193,8 @@ matches a field but whose values don't fit it (a `Time` column holding `Light`/`
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
+A foreign-key value that differs from one record only in capitals, spacing or invisible characters never reaches the model: it is
+linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed.
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
@@ -284,7 +292,7 @@ Admin Password: ********
 - **Custom types and enums** - Full support for Amplify custom types with automatic conversion
 - **Value checks in the dry run** - Enum values and `AWSTime`/`AWSURL`/`AWSEmail` formats are checked before upload, so a bad value fails the dry run (including plain `migrate`) instead of the upload
 - **Duplicate detection** - Automatically skips existing records to prevent duplicates
-- **Foreign key resolution** - Automatic relationship handling with pre-fetching for performance
+- **Foreign key resolution** - Automatic relationship handling with pre-fetching for performance; differences in capitals or spacing are linked and listed before upload
 
 ### AWS Integration
 - **Configuration caching** - Save your setup, reuse it for multiple migrations
