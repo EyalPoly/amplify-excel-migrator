@@ -175,3 +175,19 @@ def test_every_resolver_caps_its_answers(ask):
     ask(provider, max_tokens=900)
 
     assert provider.limits == [600, 600, 900, 900]
+
+
+def test_each_cut_off_answer_is_logged_with_how_to_raise_the_limit(caplog):
+    provider = CallRecorder([_cut_off_turn(), _cut_off_turn()])
+
+    structured_call(provider, "sys", "user", _TOOL, max_tokens=900)
+
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert all("submit" in w and "900" in w and "--max-tokens" in w for w in warnings)
+
+
+def test_a_complete_answer_logs_no_warning(caplog):
+    structured_call(CallRecorder([_turn_with({"x": 1})]), "sys", "user", _TOOL)
+
+    assert caplog.records == []

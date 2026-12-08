@@ -1,5 +1,6 @@
 """A resolver turns one decision into one stateless structured-output round-trip."""
 
+import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from amplify_excel_migrator.agent.llm.base import (
@@ -10,6 +11,8 @@ from amplify_excel_migrator.agent.llm.base import (
     ToolSpec,
     UserMessage,
 )
+
+logger = logging.getLogger(__name__)
 
 Validator = Callable[[Dict[str, Any]], Optional[str]]
 
@@ -39,6 +42,12 @@ def structured_call(
         if turn.truncated:
             # Resending a runaway answer invites another one, so the retry starts over.
             reason = "cut off"
+            logger.warning(
+                "The model's `%s` answer was cut off (max_tokens=%d). If this repeats, as with a thinking model, "
+                "raise the resolver's max_tokens (--max-tokens in eval_pipeline.py).",
+                tool.name,
+                max_tokens,
+            )
             messages = [UserMessage(content=user)]
             continue
         call = turn.tool_calls[0] if turn.tool_calls else None

@@ -194,7 +194,7 @@ matches a field but whose values don't fit it (a `Time` column holding `Light`/`
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
 The model gives no explanation or confidence with a proposal, which keeps its answers short: you judge the old and new value.
 Each answer is capped at 600 output tokens (at least 4000 on `ClaudeProvider`, whose thinking counts against the cap). A cut-off
-answer is asked again once, from scratch. If your model needs more, such as a thinking model, pass `max_tokens` to the
+answer is asked again once, from scratch, and each cut-off is logged as a warning. If your model needs more, such as a thinking model, pass `max_tokens` to the
 resolvers, or `--max-tokens` to `eval_pipeline.py`.
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
