@@ -54,6 +54,9 @@ class SheetPlan:
 class MigrationPlan:
     sheets: List[SheetPlan] = field(default_factory=list)
 
+    def fk_links_by_sheet(self) -> Dict[str, List[Dict[str, Any]]]:
+        return {sheet.sheet_name: [vars(link) for link in sheet.fk_links] for sheet in self.sheets if sheet.fk_links}
+
 
 @dataclass
 class SheetResult:

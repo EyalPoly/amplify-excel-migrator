@@ -229,7 +229,7 @@ class PreparationPipeline:
         ready = {s.sheet_name: s.record_count for s in final_plan.sheets if s.status == "ready" and s.record_count}
         uploaded = 0
         if ready:
-            links = {s.sheet_name: [vars(link) for link in s.fk_links] for s in final_plan.sheets if s.fk_links}
+            links = final_plan.fk_links_by_sheet()
             if links:
                 self.emit(AgentEvent(kind="fk_links", payload={"sheets": links}))
             with self._span("approval"):

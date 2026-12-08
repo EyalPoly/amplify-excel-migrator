@@ -199,7 +199,7 @@ resolvers, or `--max-tokens` to `eval_pipeline.py`.
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
 A foreign-key value that differs from one record only in capitals, spacing or invisible characters never reaches the model: it is
-linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed.
+linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed (the conversational agent emits the same event).
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
