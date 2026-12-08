@@ -24,10 +24,8 @@ _TOOL = ToolSpec(
         "properties": {
             "action": {"type": "string", "enum": ["map", "create", "ask_human"]},
             "to_value": {"type": ["string", "null"], "description": "On 'map', the candidate name; else null."},
-            "confidence": {"type": "number"},
-            "rationale": {"type": "string"},
         },
-        "required": ["action", "to_value", "confidence", "rationale"],
+        "required": ["action", "to_value"],
         "additionalProperties": False,
     },
 )
@@ -37,8 +35,6 @@ _TOOL = ToolSpec(
 class FkResolution:
     action: str
     to_value: Optional[str]
-    confidence: float
-    rationale: str
 
 
 class FkResolver:
@@ -80,8 +76,6 @@ class FkResolver:
         resolution = FkResolution(
             action=args["action"],
             to_value=args.get("to_value"),
-            confidence=float(args.get("confidence", 0.0)),
-            rationale=str(args.get("rationale", "")),
         )
         self._resolutions[key] = resolution
         return resolution

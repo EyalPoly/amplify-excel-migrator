@@ -191,6 +191,7 @@ says: it never produces a number or date the cell doesn't contain, and never cle
 valid reading, or any value with a unit or word in a number cell, is asked of you instead. A column whose name
 matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
+The model gives no explanation or confidence with a proposal, which keeps its answers short: you judge the old and new value.
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
 A foreign-key value that differs from one record only in capitals, spacing or invisible characters never reaches the model: it is

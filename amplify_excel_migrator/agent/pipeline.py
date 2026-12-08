@@ -152,18 +152,22 @@ def _mapping_id(sheet: str, column: str, from_value: Any, to_value: Any) -> str:
     return f"{sheet}:{column}:{from_value}->{to_value}"
 
 
+def _without_rationale(change: Any) -> Dict[str, Any]:
+    return {key: value for key, value in vars(change).items() if key != "rationale"}
+
+
 def _sample_rows(df: Any, limit: int = 3) -> List[Dict[str, Any]]:
     return [{k: v for k, v in row.items() if pd.notna(v)} for row in df.head(limit).to_dict("records")]
 
 
-def _missing_value_question(sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any], why: str) -> str:
+def _missing_value_question(sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any]) -> str:
     if schema_field.get("is_id"):
         expected = f"a reference to an existing {schema_field.get('related_model') or 'related'} record; give its name"
     else:
         expected = f"of type {schema_field.get('type')}"
     return (
         f"Sheet '{sheet_name}': required field '{schema_field['name']}' is empty in {group['count']} row(s) "
-        f"and has no safe default ({why}). It is {expected}. What value should fill it?"
+        f"and has no safe default. It is {expected}. What value should fill it?"
     )
 
 
@@ -309,7 +313,7 @@ class PreparationPipeline:
                         sheet_name=sheet_name,
                         current_name=m.header,
                         new_name=m.field,
-                        rationale=m.rationale,
+                        rationale="",
                     )
                 )
 
@@ -320,7 +324,7 @@ class PreparationPipeline:
                 self.emit(
                     AgentEvent(
                         kind="rename_proposal",
-                        payload={"summary": proposal.summary, "renames": [vars(r) for r in valid]},
+                        payload={"summary": proposal.summary, "renames": [_without_rationale(r) for r in valid]},
                     )
                 )
                 with self._span("approval"):
@@ -410,7 +414,6 @@ class PreparationPipeline:
                     "value": group["value"],
                     "action": res.action if res else "no_output",
                     "to_value": res.to_value if res else None,
-                    "rationale": res.rationale if res else "",
                 },
             )
         )
@@ -434,7 +437,7 @@ class PreparationPipeline:
             column=column,
             from_value=group["value"],
             to_value=res.to_value,
-            rationale=res.rationale,
+            rationale="",
         )
         if not self._approve_mapping(mapping, f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}"):
             self._needs_human.append({"sheet": sheet_name, "column": group["column"], "value": group["value"]})
@@ -443,7 +446,11 @@ class PreparationPipeline:
         return True
 
     def _approve_mapping(self, mapping: ValueMapping, summary: str) -> bool:
-        self.emit(AgentEvent(kind="value_mapping_proposal", payload={"summary": summary, "mappings": [vars(mapping)]}))
+        self.emit(
+            AgentEvent(
+                kind="value_mapping_proposal", payload={"summary": summary, "mappings": [_without_rationale(mapping)]}
+            )
+        )
         with self._span("approval"):
             result = self.approval.review_value_mappings(ValueMappingProposal(summary=summary, mappings=[mapping]))
         return bool(result.is_approved(mapping.id))
@@ -496,7 +503,6 @@ class PreparationPipeline:
                     "value": group["value"],
                     "action": res.action if res else "no_output",
                     "to_value": res.to_value if res else None,
-                    "rationale": res.rationale if res else "",
                 },
             )
         )
@@ -507,7 +513,7 @@ class PreparationPipeline:
                 column=workbook_column,
                 from_value=group["value"],
                 to_value=res.to_value,
-                rationale=res.rationale,
+                rationale="",
             )
             summary = (
                 f"Replace {group['value']!r} with {res.to_value!r} in {sheet_name}.{workbook_column} "
@@ -566,21 +572,19 @@ class PreparationPipeline:
                     "field": schema_field["name"],
                     "action": res.action if res else "no_output",
                     "value": res.value if res else None,
-                    "rationale": res.rationale if res else "",
                 },
             )
         )
         if schema_field.get("is_id") and (res is None or res.action == "default"):
             # A foreign key can only come from the human; a model that insists on a default (or says
             # nothing) must not stop the question from being asked.
-            why = res.rationale if res else "it references another record"
-            return self._fill_from_human(sheet_name, group, schema_field, why, sheets)
+            return self._fill_from_human(sheet_name, group, schema_field, sheets)
         if res is None:
             self._record_needs_value(sheet_name, group, "resolver produced no output")
             return False
         if res.action == "default":
             return self._fill_default(sheet_name, group, res, sheets)
-        return self._fill_from_human(sheet_name, group, schema_field, res.rationale, sheets)
+        return self._fill_from_human(sheet_name, group, schema_field, sheets)
 
     def _fill_default(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = workbook_column_for(sheets[sheet_name], group["column"]) or group["column"]
@@ -590,7 +594,7 @@ class PreparationPipeline:
             column=column,
             from_value=None,
             to_value=res.value,
-            rationale=res.rationale,
+            rationale="",
         )
         summary = f"Fill {group['count']} empty {column!r} cell(s) in {sheet_name} with {res.value!r}"
         if not self._approve_mapping(mapping, summary):
@@ -600,9 +604,9 @@ class PreparationPipeline:
         return True
 
     def _fill_from_human(
-        self, sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any], why: str, sheets: Dict[str, Any]
+        self, sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any], sheets: Dict[str, Any]
     ) -> bool:
-        question = _missing_value_question(sheet_name, group, schema_field, why)
+        question = _missing_value_question(sheet_name, group, schema_field)
         with self._span("approval"):
             answer = self.approval.answer(question).strip()
         self.emit(

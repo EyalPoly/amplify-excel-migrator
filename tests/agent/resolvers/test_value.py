@@ -52,10 +52,10 @@ COUNT = _f("count", "Int")
 
 
 def _map(v):
-    return {"action": "map", "to_value": v, "confidence": 0.8, "rationale": "r"}
+    return {"action": "map", "to_value": v}
 
 
-ASK = {"action": "ask_human", "to_value": None, "confidence": 0.9, "rationale": "unclear"}
+ASK = {"action": "ask_human", "to_value": None}
 
 
 def _resolve(field, bad, answers):
@@ -65,7 +65,7 @@ def _resolve(field, bad, answers):
 
 def test_enum_map_to_an_allowed_value_is_returned():
     res, _ = _resolve(COND, "Alive", [_map("ALIVE_AND_FREE")])
-    assert res == ValueResolution("map", "ALIVE_AND_FREE", 0.8, "r")
+    assert res == ValueResolution("map", "ALIVE_AND_FREE")
 
 
 def test_enum_map_outside_the_list_is_retried_then_none():
@@ -189,3 +189,18 @@ def test_map_to_na_is_rejected_unless_the_cell_says_so():
     assert res.action == "ask_human"
     res, _ = _resolve(field, "n/a", [_map("NA")])
     assert res.to_value == "NA"
+
+
+def test_tool_asks_for_no_rationale_or_confidence():
+    class Capture:
+        def generate(self, system, messages, tools):
+            self.system, self.user, self.tool = system, messages[0].content, tools[0]
+            return AssistantTurn(text="", tool_calls=[])
+
+    provider = Capture()
+    ValueResolver(provider).resolve("Observation", DEPTH, "Shallow", 1)
+
+    assert set(provider.tool.input_schema["properties"]) == {"action", "to_value"}
+    assert set(provider.tool.input_schema["required"]) == {"action", "to_value"}
+    for word in ("rationale", "confidence"):
+        assert word not in provider.system and word not in provider.user

@@ -101,11 +101,11 @@ def test_required_fields_are_filled_chained_into_fk_resolution_and_uploaded():
         schema_provider=lambda model=None: {"fields": FIELDS},
         event_sink=lambda e: None,
         header_resolver=NoHeaderResolver(),
-        fk_resolver=ScriptedFkResolver({"Sharkz": FkResolution("map", "Sharks", 0.8, "typo")}),
+        fk_resolver=ScriptedFkResolver({"Sharkz": FkResolution("map", "Sharks")}),
         missing_required_resolver=ScriptedMissingRequiredResolver(
             {
-                "count": MissingRequiredResolution("default", "1", 0.7, "a sighting counts at least one"),
-                "groupId": MissingRequiredResolution("ask_human", None, 0.9, "no data to infer a group from"),
+                "count": MissingRequiredResolution("default", "1"),
+                "groupId": MissingRequiredResolution("ask_human", None),
             }
         ),
     )

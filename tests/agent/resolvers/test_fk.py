@@ -35,13 +35,13 @@ class NoCallProvider:
 
 
 def test_map_to_candidate_name():
-    provider = OneCallProvider({"action": "map", "to_value": "Dror Gilat", "confidence": 0.7, "rationale": "typo"})
+    provider = OneCallProvider({"action": "map", "to_value": "Dror Gilat"})
     res = FkResolver(provider).resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES)
-    assert res == FkResolution(action="map", to_value="Dror Gilat", confidence=0.7, rationale="typo")
+    assert res == FkResolution(action="map", to_value="Dror Gilat")
 
 
 def test_create_verdict_passes_through():
-    provider = OneCallProvider({"action": "create", "to_value": None, "confidence": 0.9, "rationale": "new person"})
+    provider = OneCallProvider({"action": "create", "to_value": None})
     res = FkResolver(provider).resolve("Observation", "reporter", "Brand New", CANDIDATES)
     assert res.action == "create" and res.to_value is None
 
@@ -49,8 +49,8 @@ def test_create_verdict_passes_through():
 def test_map_with_unknown_to_value_retries_then_none():
     provider = SequenceProvider(
         [
-            {"action": "map", "to_value": "Not A Candidate", "confidence": 0.6, "rationale": "x"},
-            {"action": "map", "to_value": "Still Wrong", "confidence": 0.6, "rationale": "x"},
+            {"action": "map", "to_value": "Not A Candidate"},
+            {"action": "map", "to_value": "Still Wrong"},
         ]
     )
     res = FkResolver(provider).resolve("Observation", "reporter", "v", CANDIDATES)
@@ -61,8 +61,8 @@ def test_no_tool_call_returns_none():
     assert FkResolver(NoCallProvider()).resolve("Observation", "reporter", "v", CANDIDATES) is None
 
 
-MAP = {"action": "map", "to_value": "Dror Gilat", "confidence": 0.7, "rationale": "typo"}
-ASK = {"action": "ask_human", "to_value": None, "confidence": 0.2, "rationale": "unclear"}
+MAP = {"action": "map", "to_value": "Dror Gilat"}
+ASK = {"action": "ask_human", "to_value": None}
 
 
 def test_repeat_question_calls_model_once_across_sheets_and_columns():
@@ -73,7 +73,7 @@ def test_repeat_question_calls_model_once_across_sheets_and_columns():
     first = resolver.resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES)
     second = resolver.resolve("Sighting", "photographer", "Drorr Gilat", reordered)
 
-    assert first == second == FkResolution(action="map", to_value="Dror Gilat", confidence=0.7, rationale="typo")
+    assert first == second == FkResolution(action="map", to_value="Dror Gilat")
     assert provider.calls == 1
 
 
@@ -113,3 +113,24 @@ def test_failed_answer_is_asked_again():
     assert resolver.resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES) is None
     assert resolver.resolve("Observation", "photographer", "Drorr Gilat", CANDIDATES).action == "map"
     assert provider.calls == 3
+
+
+def test_tool_asks_for_no_rationale_or_confidence():
+    class Capture:
+        def generate(self, system, messages, tools):
+            self.system, self.user, self.tool = system, messages[0].content, tools[0]
+            return AssistantTurn(text="", tool_calls=[])
+
+    provider = Capture()
+    FkResolver(provider).resolve("Observation", "reporter", "v", CANDIDATES)
+
+    assert set(provider.tool.input_schema["properties"]) == {"action", "to_value"}
+    assert set(provider.tool.input_schema["required"]) == {"action", "to_value"}
+    for word in ("rationale", "confidence"):
+        assert word not in provider.system and word not in provider.user
+
+
+def test_extra_keys_from_the_model_are_ignored():
+    args = {"action": "map", "to_value": "Dror Gilat", "confidence": 0.7, "rationale": "typo"}
+    res = FkResolver(OneCallProvider(args)).resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES)
+    assert res == FkResolution("map", "Dror Gilat")

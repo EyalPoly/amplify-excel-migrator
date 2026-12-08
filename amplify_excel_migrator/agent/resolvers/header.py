@@ -24,10 +24,8 @@ _TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "field": {"type": ["string", "null"]},
-            "confidence": {"type": "number"},
-            "rationale": {"type": "string"},
         },
-        "required": ["field", "confidence", "rationale"],
+        "required": ["field"],
         "additionalProperties": False,
     },
 )
@@ -37,8 +35,6 @@ _TOOL = ToolSpec(
 class HeaderMapping:
     header: str
     field: Optional[str]
-    confidence: float
-    rationale: str
 
 
 def _prompt(header: str, samples: List[Any], candidate_fields: List[Dict[str, Any]]) -> str:
@@ -49,8 +45,7 @@ def _prompt(header: str, samples: List[Any], candidate_fields: List[Dict[str, An
     for c in candidate_fields:
         lines.append(f"- {c['name']} : {c.get('type')}")
     lines.append(
-        "Call submit_header_mapping with field = the single best-matching field name (or null if "
-        "none fits), a confidence between 0 and 1, and a short rationale."
+        "Call submit_header_mapping with field = the single best-matching field name (or null if " "none fits)."
     )
     return "\n".join(lines)
 
@@ -70,7 +65,7 @@ class HeaderResolver:
 
         def validate(args: Dict[str, Any]) -> Optional[str]:
             if "field" not in args:
-                return "Return the result as field, confidence, rationale. 'field' is a field name or null."
+                return "Return the result as 'field': a field name or null."
             field = args.get("field")
             if field is not None and field not in field_names:
                 return "field must be exactly one of the given schema field names, or null."
@@ -81,15 +76,13 @@ class HeaderResolver:
             user = _prompt(header, samples.get(header, []), candidate_fields)
             args = structured_call(self._provider, _SYSTEM, user, _TOOL, validate=validate)
             if args is None:
-                result.append(HeaderMapping(header, None, 0.0, "resolver produced no output"))
+                result.append(HeaderMapping(header, None))
                 continue
             field = args.get("field")
             result.append(
                 HeaderMapping(
                     header=header,
                     field=field if isinstance(field, str) and field else None,
-                    confidence=float(args.get("confidence", 0.0)),
-                    rationale=str(args.get("rationale", "")),
                 )
             )
         return result

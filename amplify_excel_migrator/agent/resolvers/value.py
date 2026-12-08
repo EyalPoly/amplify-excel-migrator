@@ -34,10 +34,8 @@ _TOOL = ToolSpec(
         "properties": {
             "action": {"type": "string", "enum": ["map", "ask_human"]},
             "to_value": {"type": ["string", "null"], "description": "On 'map', the corrected value; else null."},
-            "confidence": {"type": "number"},
-            "rationale": {"type": "string"},
         },
-        "required": ["action", "to_value", "confidence", "rationale"],
+        "required": ["action", "to_value"],
         "additionalProperties": False,
     },
 )
@@ -47,8 +45,6 @@ _TOOL = ToolSpec(
 class ValueResolution:
     action: str
     to_value: Optional[str]
-    confidence: float
-    rationale: str
 
 
 def _as_text(value: Any) -> Optional[str]:
@@ -109,8 +105,7 @@ def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, ex
         "cell fits. Never produce a number or date the cell does not contain."
     )
     lines.append(
-        "Call submit_value_resolution with action = map or ask_human, to_value = the corrected value "
-        "(or null), a confidence between 0 and 1, and a short rationale."
+        "Call submit_value_resolution with action = map or ask_human, to_value = the corrected value " "(or null)."
     )
     return "\n".join(lines)
 
@@ -149,8 +144,6 @@ class ValueResolver:
         return ValueResolution(
             action=action,
             to_value=_as_text(args.get("to_value")) if action == "map" else None,
-            confidence=float(args.get("confidence", 0.0)),
-            rationale=str(args.get("rationale", "")),
         )
 
     def _check_value(

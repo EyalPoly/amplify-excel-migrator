@@ -40,10 +40,8 @@ _TOOL = ToolSpec(
                 "type": ["string", "number", "boolean", "null"],
                 "description": "On 'default', the value to write; else null.",
             },
-            "confidence": {"type": "number"},
-            "rationale": {"type": "string"},
         },
-        "required": ["action", "value", "confidence", "rationale"],
+        "required": ["action", "value"],
         "additionalProperties": False,
     },
 )
@@ -53,8 +51,6 @@ _TOOL = ToolSpec(
 class MissingRequiredResolution:
     action: str
     value: Any
-    confidence: float
-    rationale: str
 
 
 def _prompt(sheet_name: str, field: Dict[str, Any], samples: List[Dict[str, Any]]) -> str:
@@ -73,8 +69,7 @@ def _prompt(sheet_name: str, field: Dict[str, Any], samples: List[Dict[str, Any]
         for row in samples:
             lines.append("- " + "; ".join(f"{column} = {value}" for column, value in row.items()))
     lines.append(
-        "Call submit_missing_required with action = default or ask_human, value = the default to write "
-        "(or null), a confidence between 0 and 1, and a short rationale."
+        "Call submit_missing_required with action = default or ask_human, value = the default to write " "(or null)."
     )
     return "\n".join(lines)
 
@@ -106,6 +101,4 @@ class MissingRequiredResolver:
         return MissingRequiredResolution(
             action=action,
             value=args.get("value") if action == "default" else None,
-            confidence=float(args.get("confidence", 0.0)),
-            rationale=str(args.get("rationale", "")),
         )

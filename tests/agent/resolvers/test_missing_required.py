@@ -27,16 +27,16 @@ class SequenceProvider:
 
 
 def test_default_for_string_scalar_returns_the_value():
-    provider = SequenceProvider([{"action": "default", "value": "n/a", "confidence": 0.8, "rationale": "no source"}])
+    provider = SequenceProvider([{"action": "default", "value": "n/a"}])
     res = MissingRequiredResolver(provider).resolve("Observation", NOTES, SAMPLES)
-    assert res == MissingRequiredResolution(action="default", value="n/a", confidence=0.8, rationale="no source")
+    assert res == MissingRequiredResolution(action="default", value="n/a")
 
 
 def test_default_on_fk_field_is_retried_then_none():
     provider = SequenceProvider(
         [
-            {"action": "default", "value": "Sharks", "confidence": 0.5, "rationale": "x"},
-            {"action": "default", "value": "Sharks", "confidence": 0.5, "rationale": "x"},
+            {"action": "default", "value": "Sharks"},
+            {"action": "default", "value": "Sharks"},
         ]
     )
     assert MissingRequiredResolver(provider).resolve("Observation", GROUP, SAMPLES) is None
@@ -46,16 +46,16 @@ def test_default_on_fk_field_is_retried_then_none():
 def test_default_on_fk_field_can_be_corrected_to_ask_human():
     provider = SequenceProvider(
         [
-            {"action": "default", "value": "Sharks", "confidence": 0.5, "rationale": "x"},
-            {"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "no data"},
+            {"action": "default", "value": "Sharks"},
+            {"action": "ask_human", "value": None},
         ]
     )
     res = MissingRequiredResolver(provider).resolve("Observation", GROUP, SAMPLES)
-    assert res == MissingRequiredResolution(action="ask_human", value=None, confidence=0.9, rationale="no data")
+    assert res == MissingRequiredResolution(action="ask_human", value=None)
 
 
 def test_ask_human_drops_any_value_the_model_sent():
-    provider = SequenceProvider([{"action": "ask_human", "value": "maybe 1", "confidence": 0.6, "rationale": "varies"}])
+    provider = SequenceProvider([{"action": "ask_human", "value": "maybe 1"}])
     res = MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
     assert res.action == "ask_human" and res.value is None
 
@@ -63,8 +63,8 @@ def test_ask_human_drops_any_value_the_model_sent():
 def test_default_without_a_value_is_retried():
     provider = SequenceProvider(
         [
-            {"action": "default", "value": None, "confidence": 0.5, "rationale": "x"},
-            {"action": "default", "value": "n/a", "confidence": 0.5, "rationale": "none seen"},
+            {"action": "default", "value": None},
+            {"action": "default", "value": "n/a"},
         ]
     )
     res = MissingRequiredResolver(provider).resolve("Observation", NOTES, SAMPLES)
@@ -75,7 +75,7 @@ def test_echoed_input_without_an_action_is_retried():
     provider = SequenceProvider(
         [
             {"sheet": "Observation", "field": "count"},
-            {"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "varies"},
+            {"action": "ask_human", "value": None},
         ]
     )
     res = MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
@@ -88,7 +88,7 @@ def test_no_tool_call_returns_none():
 
 
 def test_prompt_is_prose_naming_the_field_and_sample_values():
-    provider = SequenceProvider([{"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "x"}])
+    provider = SequenceProvider([{"action": "ask_human", "value": None}])
     MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
     prompt = provider.users[0]
     assert '"count"' in prompt and "Int" in prompt
@@ -97,7 +97,7 @@ def test_prompt_is_prose_naming_the_field_and_sample_values():
 
 
 def test_fk_prompt_says_the_field_cannot_be_defaulted():
-    provider = SequenceProvider([{"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "x"}])
+    provider = SequenceProvider([{"action": "ask_human", "value": None}])
     MissingRequiredResolver(provider).resolve("Observation", GROUP, SAMPLES)
     assert "cannot be defaulted" in provider.users[0]
 
@@ -107,7 +107,7 @@ FLAG = {"name": "verified", "type": "Boolean", "required": True, "is_id": False}
 
 
 def test_default_on_a_date_field_is_retried_then_none():
-    bad = {"action": "default", "value": "2015-06-19T00:00:00Z", "confidence": 0.6, "rationale": "common date"}
+    bad = {"action": "default", "value": "2015-06-19T00:00:00Z"}
     provider = SequenceProvider([bad, bad])
     assert MissingRequiredResolver(provider).resolve("Observation", DATE, SAMPLES) is None
     assert provider.calls == 2
@@ -116,8 +116,8 @@ def test_default_on_a_date_field_is_retried_then_none():
 def test_default_on_a_numeric_field_can_be_corrected_to_ask_human():
     provider = SequenceProvider(
         [
-            {"action": "default", "value": 0, "confidence": 0.5, "rationale": "x"},
-            {"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "real count unknown"},
+            {"action": "default", "value": 0},
+            {"action": "ask_human", "value": None},
         ]
     )
     res = MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
@@ -125,12 +125,27 @@ def test_default_on_a_numeric_field_can_be_corrected_to_ask_human():
 
 
 def test_default_on_a_boolean_field_is_still_allowed():
-    provider = SequenceProvider([{"action": "default", "value": False, "confidence": 0.7, "rationale": "x"}])
+    provider = SequenceProvider([{"action": "default", "value": False}])
     res = MissingRequiredResolver(provider).resolve("Observation", FLAG, SAMPLES)
     assert res.action == "default" and res.value is False
 
 
 def test_prompt_for_a_measured_field_says_it_cannot_be_defaulted():
-    provider = SequenceProvider([{"action": "ask_human", "value": None, "confidence": 0.9, "rationale": "x"}])
+    provider = SequenceProvider([{"action": "ask_human", "value": None}])
     MissingRequiredResolver(provider).resolve("Observation", DATE, SAMPLES)
     assert "cannot be defaulted" in provider.users[0]
+
+
+def test_tool_asks_for_no_rationale_or_confidence():
+    class Capture:
+        def generate(self, system, messages, tools):
+            self.system, self.user, self.tool = system, messages[0].content, tools[0]
+            return AssistantTurn(text="", tool_calls=[])
+
+    provider = Capture()
+    MissingRequiredResolver(provider).resolve("Observation", COUNT, SAMPLES)
+
+    assert set(provider.tool.input_schema["properties"]) == {"action", "value"}
+    assert set(provider.tool.input_schema["required"]) == {"action", "value"}
+    for word in ("rationale", "confidence"):
+        assert word not in provider.system and word not in provider.user
