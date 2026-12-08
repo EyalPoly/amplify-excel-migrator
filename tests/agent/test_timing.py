@@ -3,13 +3,13 @@ from types import SimpleNamespace
 import pytest
 
 from amplify_excel_migrator.agent.llm.base import (
-    AssistantMessage,
     AssistantTurn,
     LLMProvider,
+    RETRY_REASON,
     ToolCall,
     UserMessage,
 )
-from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
+from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, person_waits, summarize
 
 
 class FakeClock:
@@ -28,10 +28,10 @@ def _recorder():
     return TimingRecorder(clock=clock), clock
 
 
-def _call(rec, clock, duration, retry=False, prompt=10, completion=5):
+def _call(rec, clock, duration, retry_reason=None, prompt=10, completion=5):
     start = rec.now()
     clock.advance(duration)
-    rec.record_call(start, duration, prompt, completion, retry, 1)
+    rec.record_call(start, duration, prompt, completion, retry_reason, 1)
 
 
 def test_stage_records_duration_and_name():
@@ -76,7 +76,7 @@ def test_record_call_takes_current_stage():
 def test_summarize_aggregates():
     rec, clock = _recorder()
     _call(rec, clock, 1.0)
-    _call(rec, clock, 2.0, retry=True)
+    _call(rec, clock, 2.0, retry_reason="no tool call")
     _call(rec, clock, 3.0)
     for _ in range(2):
         with rec.stage("build_plan"):
@@ -182,11 +182,19 @@ def test_missing_usage_gives_none(raw):
     assert record["completion_tokens"] is None
 
 
-def test_retry_flag_when_messages_carry_history():
+def test_timed_provider_records_the_retry_reason():
     rec, clock = _recorder()
-    history = [UserMessage(content="a"), AssistantMessage(text="b", tool_calls=[]), UserMessage(content="c")]
-    TimedProvider(FakeInner(clock), rec).generate("s", history, [])
-    assert _llm_records(rec)[0]["retry"] is True
+    provider = TimedProvider(FakeInner(clock), rec)
+    provider.generate("s", [UserMessage(content="a")], [])
+    token = RETRY_REASON.set("no tool call")
+    try:
+        provider.generate("s", [UserMessage(content="a")], [])
+    finally:
+        RETRY_REASON.reset(token)
+
+    first, second = _llm_records(rec)
+    assert (first["retry"], first["retry_reason"]) == (False, None)
+    assert (second["retry"], second["retry_reason"]) == (True, "no tool call")
 
 
 def test_exception_still_records_and_propagates():
@@ -248,3 +256,56 @@ def test_summary_table_says_reasks_not_retries():
     text = format_summary(summarize(rec))
     assert "re-asks" in text
     assert "retries" not in text
+
+
+def _approvals(rec, clock, *windows):
+    for start, end in windows:
+        clock.advance(start - clock.t)
+        with rec.stage("approval"):
+            clock.advance(end - start)
+
+
+def test_person_waits():
+    rec, clock = _recorder()
+    _approvals(rec, clock, (10, 11), (13, 14))
+    with rec.stage("fk"):
+        _approvals(rec, clock, (20, 21))
+
+    assert person_waits(rec.records) == {
+        "prompts": 3,
+        "first_prompt_s": 10.0,
+        "total_gap_s": 8.0,
+        "longest_gap_s": 6.0,
+    }
+    assert summarize(rec)["person_waits"] == person_waits(rec.records)
+
+
+def test_person_waits_without_prompts():
+    assert person_waits([]) == {"prompts": 0, "first_prompt_s": None, "total_gap_s": 0.0, "longest_gap_s": 0.0}
+
+
+def test_summary_reports_calls_and_answer_tokens_per_stage():
+    rec, clock = _recorder()
+    with rec.stage("fk"):
+        _call(rec, clock, 1.0)
+        _call(rec, clock, 1.0, retry_reason="bad name")
+        with rec.stage("approval"):
+            clock.advance(1.0)
+    with rec.stage("value"):
+        _call(rec, clock, 1.0, retry_reason="cut off", completion=None)
+        _call(rec, clock, 1.0, retry_reason="cut off", completion=None)
+
+    summary = summarize(rec)
+
+    by_stage = summary["by_stage"]
+    assert (by_stage["fk"]["calls"], by_stage["fk"]["completion_tokens"]) == (2, 10)
+    assert (by_stage["value"]["calls"], by_stage["value"]["completion_tokens"]) == (2, None)
+    assert (by_stage["approval"]["calls"], by_stage["approval"]["completion_tokens"]) == (0, None)
+    assert summary["calls"]["retry_reasons"] == [
+        {"stage": "value", "reason": "cut off", "count": 2},
+        {"stage": "fk", "reason": "bad name", "count": 1},
+    ]
+    text = format_summary(summary)
+    assert "mean answer 5 tok" in text
+    assert "Retry reasons:" in text and "value: 2x cut off" in text
+    assert "first prompt" in text

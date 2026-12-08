@@ -1,6 +1,8 @@
 from typing import Any, Dict, List, Optional
 
-from amplify_excel_migrator.agent.llm.base import AssistantTurn, ToolCall, ToolSpec
+import pytest
+
+from amplify_excel_migrator.agent.llm.base import RETRY_REASON, AssistantTurn, ToolCall, ToolSpec
 from amplify_excel_migrator.agent.resolvers.base import structured_call
 
 _TOOL = ToolSpec(name="submit", description="", input_schema={"type": "object"})
@@ -51,3 +53,40 @@ def test_validate_failure_retries_then_succeeds():
 
     assert structured_call(provider, "sys", "user", _TOOL, validate=validate, max_retries=1) == {"x": 2}
     assert provider.calls == 2
+
+
+class ReasonRecorder:
+    def __init__(self, turns):
+        self._turns = list(turns)
+        self.reasons = []
+
+    def generate(self, system, messages, tools):
+        self.reasons.append(RETRY_REASON.get())
+        return self._turns.pop(0)
+
+
+def test_retry_reason_is_visible_to_the_provider():
+    provider = ReasonRecorder([_empty_turn(), _turn_with({"x": 1})])
+    structured_call(provider, "sys", "user", _TOOL)
+    assert provider.reasons == [None, "no tool call"]
+
+    provider = ReasonRecorder([_turn_with({"x": 1}), _turn_with({"x": 2})])
+    structured_call(provider, "sys", "user", _TOOL, validate=lambda a: None if a["x"] == 2 else "bad")
+    assert provider.reasons == [None, "bad"]
+    assert RETRY_REASON.get() is None
+
+
+def test_retry_reason_is_reset_when_the_provider_raises():
+    class Failing:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, system, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                return _empty_turn()
+            raise RuntimeError("down")
+
+    with pytest.raises(RuntimeError):
+        structured_call(Failing(), "sys", "user", _TOOL)
+    assert RETRY_REASON.get() is None

@@ -208,7 +208,7 @@ into the model, because `/v1` cannot set it.
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
 to the output JSON under `timing`: total wall-clock split into LLM time, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
 and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
-`final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call) and failed calls. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
+`final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call, with the reason for each) and failed calls. Each stage with model calls also shows how many and their mean answer length, and a `Waits` line shows what a person reviewing would have waited: time to the first prompt, and the total and longest gap between prompts. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
 
 #### Local model

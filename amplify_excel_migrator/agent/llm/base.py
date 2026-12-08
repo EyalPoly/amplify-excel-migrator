@@ -1,8 +1,12 @@
 """Provider-agnostic LLM types and interface for the agent loop."""
 
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+# Why the current call is a retry. A context variable, so `LLMProvider.generate` keeps its signature.
+RETRY_REASON: ContextVar[Optional[str]] = ContextVar("retry_reason", default=None)
 
 
 @dataclass
