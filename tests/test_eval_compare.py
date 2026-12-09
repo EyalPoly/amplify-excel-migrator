@@ -67,3 +67,9 @@ def test_cli_prints_the_differences_of_two_output_files(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "'Drorr'" in out and "create" in out
     assert "1 real difference(s)" in out
+
+
+@pytest.mark.parametrize("old, new", [(None, "None"), ("None", "x")], ids=["null_vs_text", "text_vs_text"])
+@pytest.mark.parametrize("action", ["ask_human", "create"])
+def test_to_value_only_matters_for_a_map(action, old, new):
+    assert real_differences([_event(action, old)], [_event(action, new)]) == []

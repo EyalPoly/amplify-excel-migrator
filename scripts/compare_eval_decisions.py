@@ -24,7 +24,8 @@ def decisions(events: List[Dict[str, Any]]) -> Dict[Key, Decision]:
         key = (event["kind"], payload["sheet"], payload["column"], str(payload["value"]))
         # The pipeline treats a missing answer like a request for a human.
         action = "ask_human" if payload["action"] == "no_output" else payload["action"]
-        found[key] = (action, payload["to_value"])
+        # Only a map uses to_value; the model often writes "None" or a name there for other actions.
+        found[key] = (action, payload["to_value"] if action == "map" else None)
     return found
 
 
