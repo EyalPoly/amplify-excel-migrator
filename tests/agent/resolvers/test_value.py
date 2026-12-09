@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from amplify_excel_migrator.agent.llm.base import AssistantTurn, ToolCall
 from amplify_excel_migrator.agent.resolvers.value import ValueResolution, ValueResolver
@@ -52,10 +53,10 @@ COUNT = _f("count", "Int")
 
 
 def _map(v):
-    return {"action": "map", "to_value": v, "confidence": 0.8, "rationale": "r"}
+    return {"action": "map", "to_value": v}
 
 
-ASK = {"action": "ask_human", "to_value": None, "confidence": 0.9, "rationale": "unclear"}
+ASK = {"action": "ask_human", "to_value": None}
 
 
 def _resolve(field, bad, answers):
@@ -65,7 +66,7 @@ def _resolve(field, bad, answers):
 
 def test_enum_map_to_an_allowed_value_is_returned():
     res, _ = _resolve(COND, "Alive", [_map("ALIVE_AND_FREE")])
-    assert res == ValueResolution("map", "ALIVE_AND_FREE", 0.8, "r")
+    assert res == ValueResolution("map", "ALIVE_AND_FREE")
 
 
 def test_enum_map_outside_the_list_is_retried_then_none():
@@ -86,7 +87,7 @@ def test_number_reformatted_from_the_cell_is_accepted():
 
 
 def test_number_not_in_the_cell_is_rejected():
-    res, _ = _resolve(DEPTH, "Shallow", [_map("5"), _map("5")])
+    res, _ = _resolve(DEPTH, "??", [_map("5"), _map("5")])
     assert res is None
     res, _ = _resolve(TEMP, "23-26°", [_map("24.5"), _map("24.5")])
     assert res is None
@@ -107,11 +108,30 @@ def test_map_equal_to_the_bad_value_is_rejected():
     assert res.action == "ask_human"
 
 
-def test_letters_in_a_number_cell_force_ask_human():
-    res, _ = _resolve(WIDTH, "1.2 מטר", [_map("1.2"), ASK])
-    assert res.action == "ask_human"
-    res, _ = _resolve(WIDTH, "3.10 m", [_map("3.10"), ASK])
-    assert res.action == "ask_human"
+class ExplodingProvider:
+    def generate(self, system, messages, tools):
+        raise AssertionError("the model must not be called")
+
+
+@pytest.mark.parametrize(
+    "type_, cell",
+    [("Int", "5 pups"), ("Float", "23C"), ("Integer", "about 3"), ("Float", "1.2 מטר"), ("Float", "3.10 m")],
+)
+def test_number_cell_with_a_letter_asks_a_human_without_the_model(type_, cell):
+    field = {"name": "count", "type": type_}
+    assert ValueResolver(ExplodingProvider()).resolve("S", field, cell, 1) == ValueResolution("ask_human", None)
+
+
+def test_empty_to_value_retry_tells_the_model_it_may_ask():
+    class Recording(SequenceProvider):
+        def generate(self, system, messages, tools):
+            self.last = messages[-1].content
+            return super().generate(system, messages, tools)
+
+    provider = Recording([_map(""), ASK])
+    ValueResolver(provider).resolve("Observation", DEPTH, "??", 1)
+
+    assert provider.last.endswith("If you cannot give one, answer 'ask_human'.")
 
 
 def test_symbols_in_a_number_cell_still_allow_a_map():
@@ -120,7 +140,7 @@ def test_symbols_in_a_number_cell_still_allow_a_map():
 
 
 def test_ask_human_drops_any_value():
-    res, _ = _resolve(DEPTH, "Shallow", [{**ASK, "to_value": "maybe"}])
+    res, _ = _resolve(DEPTH, "??", [{**ASK, "to_value": "maybe"}])
     assert res.to_value is None
 
 
@@ -147,7 +167,7 @@ def test_in_groups_prompt_explains_the_dash():
 
 
 def test_no_tool_call_returns_none():
-    res, _ = _resolve(DEPTH, "Shallow", [None, None])
+    res, _ = _resolve(DEPTH, "??", [None, None])
     assert res is None
 
 
@@ -189,3 +209,18 @@ def test_map_to_na_is_rejected_unless_the_cell_says_so():
     assert res.action == "ask_human"
     res, _ = _resolve(field, "n/a", [_map("NA")])
     assert res.to_value == "NA"
+
+
+def test_tool_asks_for_no_rationale_or_confidence():
+    class Capture:
+        def generate(self, system, messages, tools):
+            self.system, self.user, self.tool = system, messages[0].content, tools[0]
+            return AssistantTurn(text="", tool_calls=[])
+
+    provider = Capture()
+    ValueResolver(provider).resolve("Observation", DEPTH, "??", 1)
+
+    assert set(provider.tool.input_schema["properties"]) == {"action", "to_value"}
+    assert set(provider.tool.input_schema["required"]) == {"action", "to_value"}
+    for word in ("rationale", "confidence"):
+        assert word not in provider.system and word not in provider.user

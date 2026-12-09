@@ -178,6 +178,10 @@ def run_interactive_migration(orchestrator, progress_reporter, excel_path):
         if sheet_plan.status == "skipped":
             print(f"\n⚠️  Skipping sheet '{sheet_plan.sheet_name}': no matching model found in schema.")
             continue
+        if sheet_plan.fk_links:
+            print(f"\nValues in {sheet_plan.sheet_name} linked to a record spelled differently:")
+            for link in sheet_plan.fk_links:
+                print(f"  {link}")
         confirm = input(f"\nUpload {sheet_plan.record_count} records of {sheet_plan.sheet_name} to Amplify? (yes/no): ")
         if confirm.lower() == "yes":
             selected_sheets.add(sheet_plan.sheet_name)

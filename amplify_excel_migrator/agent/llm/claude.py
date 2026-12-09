@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Optional
 
 from amplify_excel_migrator.agent.llm.base import (
+    OUTPUT_LIMIT,
     AssistantMessage,
     AssistantTurn,
     LLMProvider,
@@ -15,6 +16,8 @@ from amplify_excel_migrator.agent.llm.base import (
 
 DEFAULT_MODEL = "claude-opus-4-8"
 MAX_TOKENS = 16000
+# Thinking is drawn from the output budget, so a cap sized for the answer alone would cut off nearly every call.
+CLAUDE_MIN_OUTPUT_LIMIT = 4000
 
 
 class ClaudeProvider(LLMProvider):
@@ -38,9 +41,10 @@ class ClaudeProvider(LLMProvider):
         self._temperature = temperature
 
     def generate(self, system: str, messages: List[Message], tools: List[ToolSpec]) -> AssistantTurn:
+        limit = OUTPUT_LIMIT.get()
         kwargs: Dict[str, Any] = {
             "model": self._model,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": max(limit, CLAUDE_MIN_OUTPUT_LIMIT) if limit else MAX_TOKENS,
             "thinking": {"type": "adaptive"},
             "output_config": {"effort": self._effort},
             "system": system,
@@ -59,7 +63,11 @@ class ClaudeProvider(LLMProvider):
                 tool_calls.append(ToolCall(id=block.id, name=block.name, arguments=dict(block.input)))
         # raw carries the original content blocks (incl. thinking) for verbatim multi-turn round-trip.
         return AssistantTurn(
-            text="".join(text_parts), tool_calls=tool_calls, raw=response.content, usage=response.usage
+            text="".join(text_parts),
+            tool_calls=tool_calls,
+            raw=response.content,
+            usage=response.usage,
+            truncated=response.stop_reason == "max_tokens",
         )
 
     @staticmethod

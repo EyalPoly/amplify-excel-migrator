@@ -1,6 +1,7 @@
 import json
 
 import pandas as pd
+import pytest
 
 from amplify_excel_migrator.agent.llm.base import AssistantTurn, LLMProvider, ToolCall
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
@@ -8,6 +9,7 @@ from amplify_excel_migrator.agent.approval import RecordingApprovalHandler
 from amplify_excel_migrator.agent.models import ApprovalResult
 from amplify_excel_migrator.agent.session import AgentSession, _DRY_RUN_REQUIRED
 from amplify_excel_migrator.migration.models import (
+    FkLink,
     MigrationPlan,
     MigrationResult,
     RecordFailure,
@@ -1502,3 +1504,30 @@ def test_ask_user_is_not_terminal_and_feeds_answer_back():
     second_call_messages = provider.seen_messages[1]
     tool_results = [m for m in second_call_messages if isinstance(m, ToolResultMessage)]
     assert any('"answer": "grp-7"' in m.content for m in tool_results)
+
+
+@pytest.mark.parametrize("fk_links", [[FkLink("country", "il", "IL", 2)], []], ids=["linked", "none_linked"])
+def test_linked_values_are_reported_before_the_upload_is_reviewed(fk_links):
+    class LinkingOrchestrator(RecordingOrchestrator):
+        def build_plan(self):
+            plan = super().build_plan()
+            plan.sheets[0].fk_links = fk_links
+            return plan
+
+    events = []
+    seen_at_review = []
+
+    class Handler(RecordingApprovalHandler):
+        def review_upload(self, ready):
+            seen_at_review.extend(e for e in events if e.kind == "fk_links")
+            return super().review_upload(ready)
+
+    turns = [_dry_run_turn(), AssistantTurn(text="", tool_calls=[ToolCall("u", "upload", {})]), _finish_turn()]
+    session = _make_session(ScriptedProvider(turns), Handler(change_results=[], upload_selections=[set()]), events)
+    session.orchestrator = LinkingOrchestrator()
+
+    session.run("Migrate this workbook.")
+
+    expected = {"sheets": {"Reporter": [{"column": "country", "value": "il", "record_name": "IL", "rows": 2}]}}
+    assert [e.payload for e in seen_at_review] == ([expected] if fk_links else [])
+    assert len([e for e in events if e.kind == "fk_links"]) == len(seen_at_review)

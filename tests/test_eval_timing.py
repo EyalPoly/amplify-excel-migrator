@@ -52,3 +52,39 @@ def test_save_partial_writes_timing_and_events_for_a_crashed_run(tmp_path):
     assert data["crashed"] == "RuntimeError: down"
     assert data["timing"]["by_stage"]["fk"]["total_s"] == 2.0
     assert data["events"][0]["kind"] == "dry_run"
+
+
+def test_prompt_recorder_saves_first_attempts_of_fk_and_value(tmp_path):
+    import json
+
+    from eval_pipeline import PromptRecorder
+
+    from amplify_excel_migrator.agent.llm.base import RETRY_REASON, ToolSpec, UserMessage
+
+    class Inner:
+        def generate(self, system, messages, tools):
+            return "turn"
+
+    recorder = TimingRecorder()
+    path = tmp_path / "prompts.jsonl"
+    path.write_text("left over from an earlier run\n", encoding="utf-8")
+    provider = PromptRecorder(Inner(), recorder, str(path))
+    tool = ToolSpec("submit", "S", {"type": "object"})
+
+    def ask(stage, user, retry_reason=None):
+        token = RETRY_REASON.set(retry_reason)
+        try:
+            with recorder.stage(stage):
+                return provider.generate("sys", [UserMessage(content=user)], [tool])
+        finally:
+            RETRY_REASON.reset(token)
+
+    assert ask("headers", "h") == "turn"
+    ask("fk", "דרור")
+    ask("fk", "again", retry_reason="no tool call")
+    ask("value", "v")
+
+    lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [(line["stage"], line["user"]) for line in lines] == [("fk", "דרור"), ("value", "v")]
+    assert lines[0]["system"] == "sys"
+    assert lines[0]["tool"] == {"name": "submit", "description": "S", "input_schema": {"type": "object"}}

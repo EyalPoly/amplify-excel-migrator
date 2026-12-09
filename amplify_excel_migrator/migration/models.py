@@ -22,6 +22,18 @@ class RecordFailure:
     field_errors: List[FieldError] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class FkLink:
+    column: str
+    value: str
+    record_name: str
+    rows: int
+
+    def __str__(self) -> str:
+        unit = "row" if self.rows == 1 else "rows"
+        return f"{self.column}: {self.value!r} → {self.record_name!r} ({self.rows} {unit})"
+
+
 @dataclass
 class SheetPlan:
     sheet_name: str
@@ -35,11 +47,15 @@ class SheetPlan:
     row_dict_by_primary: Dict[str, Dict[str, Any]]
     # (record, source row) pairs; several rows can share a primary value.
     record_rows: List[Tuple[Any, Dict[str, Any]]] = field(default_factory=list)
+    fk_links: List[FkLink] = field(default_factory=list)
 
 
 @dataclass
 class MigrationPlan:
     sheets: List[SheetPlan] = field(default_factory=list)
+
+    def fk_links_by_sheet(self) -> Dict[str, List[Dict[str, Any]]]:
+        return {sheet.sheet_name: [vars(link) for link in sheet.fk_links] for sheet in self.sheets if sheet.fk_links}
 
 
 @dataclass

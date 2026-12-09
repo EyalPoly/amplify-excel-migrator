@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict, List, Optional
 
 from amplify_excel_migrator.agent.llm.base import (
+    OUTPUT_LIMIT,
     AssistantMessage,
     AssistantTurn,
     LLMProvider,
@@ -53,7 +54,7 @@ class OpenAICompatibleProvider(LLMProvider):
 
         kwargs: Dict[str, Any] = {
             "model": self._model,
-            "max_tokens": self._max_tokens,
+            "max_tokens": OUTPUT_LIMIT.get() or self._max_tokens,
             "messages": api_messages,
         }
         if self._temperature is not None:
@@ -66,24 +67,34 @@ class OpenAICompatibleProvider(LLMProvider):
                 kwargs["tool_choice"] = self._tool_choice
 
         response = self._client.chat.completions.create(**kwargs)
-        message = response.choices[0].message
+        choice = response.choices[0]
+        message = choice.message
 
         schemas_by_name = {t.name: t.input_schema for t in tools}
         tool_calls: List[ToolCall] = []
         for call in message.tool_calls or []:
-            arguments = json.loads(call.function.arguments or "{}")
+            try:
+                arguments = json.loads(call.function.arguments or "{}")
+            except ValueError:
+                continue
+            # A call cut off or garbled by the model is treated as no call, so the caller can ask again.
+            if not isinstance(arguments, dict):
+                continue
             schema = schemas_by_name.get(call.function.name)
             if schema is not None:
                 arguments = self._coerce_string_encoded_containers(arguments, schema)
             tool_calls.append(ToolCall(id=call.id, name=call.function.name, arguments=arguments))
-        return AssistantTurn(text=message.content or "", tool_calls=tool_calls, raw=response)
+        return AssistantTurn(
+            text=message.content or "",
+            tool_calls=tool_calls,
+            raw=response,
+            truncated=choice.finish_reason == "length",
+        )
 
     @staticmethod
     def _coerce_string_encoded_containers(arguments: Dict[str, Any], schema: Dict[str, Any]) -> Dict[str, Any]:
         # Some models/servers serialize nested array/object arguments as a JSON string. The tool schema
         # is the source of truth for which properties should be containers, so re-parse only those.
-        if not isinstance(arguments, dict):
-            return arguments
         for name, prop in schema.get("properties", {}).items():
             if prop.get("type") in ("array", "object") and isinstance(arguments.get(name), str):
                 try:

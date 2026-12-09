@@ -4,8 +4,10 @@ import pytest
 from unittest.mock import MagicMock
 import pandas as pd
 
+from amplify_excel_migrator.data.transformer import DataTransformer
+from amplify_excel_migrator.schema import FieldParser
 from amplify_excel_migrator.migration.orchestrator import MigrationOrchestrator
-from amplify_excel_migrator.migration.models import RecordFailure, FieldError
+from amplify_excel_migrator.migration.models import RecordFailure, FieldError, FkLink
 
 
 @pytest.fixture
@@ -298,6 +300,49 @@ class TestTransformRowsToRecords:
         pd.testing.assert_frame_equal(passed_df, df)
         assert passed_df is not df  # planning works on a copy, never the caller's frame
         assert passed_model is parsed_model
+
+
+def test_plan_lists_linked_fk_values_grouped_by_column_most_rows_first(
+    mock_excel_reader, mock_amplify_client, mock_batch_uploader
+):
+    orchestrator = MigrationOrchestrator(
+        excel_reader=mock_excel_reader,
+        data_transformer=DataTransformer(FieldParser()),
+        amplify_client=mock_amplify_client,
+        field_parser=FieldParser(),
+        batch_uploader=mock_batch_uploader,
+    )
+    fk = {"is_id": True, "is_required": True, "is_list": False, "is_scalar": True, "type": "ID"}
+    parsed_model = {
+        "fields": [
+            {**fk, "name": "reporterId", "related_model": "Reporter"},
+            {**fk, "name": "photographerId", "related_model": "Photographer"},
+        ]
+    }
+    mock_excel_reader.read_all_sheets.return_value = {
+        "Sighting": pd.DataFrame(
+            {
+                "reporter": ["dana levi", "Dana Levi", "Dana Levi"],
+                "photographer": ["MERON SEGEV", "meron segev", "meron segev"],
+            }
+        )
+    }
+    orchestrator._get_parsed_model_structure = MagicMock(return_value=parsed_model)
+    mock_amplify_client.get_primary_field_name.return_value = ("reporter", False, "ID")
+    mock_amplify_client.build_foreign_key_lookups.return_value = {
+        "Reporter": {"lookup": {"Dana Levi": "r-1"}},
+        "Photographer": {"lookup": {"Meron Segev": "p-1"}},
+    }
+
+    links = orchestrator.build_plan().sheets[0].fk_links
+
+    assert links == [
+        FkLink("photographer", "meron segev", "Meron Segev", 2),
+        FkLink("photographer", "MERON SEGEV", "Meron Segev", 1),
+        FkLink("reporter", "dana levi", "Dana Levi", 1),
+    ]
+    assert str(links[0]) == "photographer: 'meron segev' → 'Meron Segev' (2 rows)"
+    assert str(links[1]) == "photographer: 'MERON SEGEV' → 'Meron Segev' (1 row)"
 
 
 class TestGetParsedModelStructure:

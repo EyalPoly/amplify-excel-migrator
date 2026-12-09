@@ -511,6 +511,10 @@ class AgentSession:
         plan = orchestrator.build_plan()
         ready = {s.sheet_name: s.record_count for s in plan.sheets if s.status == "ready"}
 
+        links = plan.fk_links_by_sheet()
+        if links:
+            self.emit(AgentEvent(kind="fk_links", payload={"sheets": links}))
+
         selected = self.approval.review_upload(ready)  # blocks for human confirmation
         result = orchestrator.execute(plan, selected_sheets=selected)
 

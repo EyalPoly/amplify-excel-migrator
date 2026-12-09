@@ -1,11 +1,13 @@
 """Headless migration engine: builds an inspectable plan and executes uploads."""
 
 import logging
+from collections import Counter
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
 from amplify_excel_migrator.migration.models import (
+    FkLink,
     MigrationPlan,
     MigrationResult,
     RecordFailure,
@@ -59,8 +61,9 @@ class MigrationOrchestrator:
             )
 
         record_rows: List[Tuple[Any, Dict[str, Any]]] = []
+        fk_links: Counter = Counter()
         records, row_dict_by_primary, parsing_failures = self._transform_rows_to_records(
-            df, parsed_model_structure, sheet_name, record_rows
+            df, parsed_model_structure, sheet_name, record_rows, fk_links
         )
         return SheetPlan(
             sheet_name=sheet_name,
@@ -73,6 +76,10 @@ class MigrationOrchestrator:
             parsed_model_structure=parsed_model_structure,
             row_dict_by_primary=row_dict_by_primary,
             record_rows=record_rows,
+            fk_links=sorted(
+                (FkLink(column, value, name, rows) for (column, value, name), rows in fk_links.items()),
+                key=lambda link: (link.column, -link.rows, link.value),
+            ),
         )
 
     def execute(self, plan: MigrationPlan, selected_sheets: Optional[Set[str]] = None) -> MigrationResult:
@@ -124,6 +131,7 @@ class MigrationOrchestrator:
         parsed_model_structure: Dict[str, Any],
         sheet_name: str,
         record_rows: Optional[List[Tuple[Any, Dict[str, Any]]]] = None,
+        fk_links: Optional[Counter] = None,
     ) -> Tuple[List[Any], Dict[str, Dict], List[RecordFailure]]:
         df = df.drop(columns=["ERROR"], errors="ignore").rename(columns=self.data_transformer.to_camel_case)
         primary_field, _, _ = self.amplify_client.get_primary_field_name(sheet_name, parsed_model_structure)
@@ -139,6 +147,7 @@ class MigrationOrchestrator:
             primary_field,
             fk_lookup_cache,
             record_rows=record_rows,
+            fk_links=fk_links,
         )
 
         parsing_failures = [

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
-from amplify_excel_migrator.agent.resolvers.base import structured_call
+from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
 from amplify_excel_migrator.schema import FieldParser
 
 _ACTIONS = {"map", "ask_human"}
@@ -34,10 +34,8 @@ _TOOL = ToolSpec(
         "properties": {
             "action": {"type": "string", "enum": ["map", "ask_human"]},
             "to_value": {"type": ["string", "null"], "description": "On 'map', the corrected value; else null."},
-            "confidence": {"type": "number"},
-            "rationale": {"type": "string"},
         },
-        "required": ["action", "to_value", "confidence", "rationale"],
+        "required": ["action", "to_value"],
         "additionalProperties": False,
     },
 )
@@ -47,8 +45,6 @@ _TOOL = ToolSpec(
 class ValueResolution:
     action: str
     to_value: Optional[str]
-    confidence: float
-    rationale: str
 
 
 def _as_text(value: Any) -> Optional[str]:
@@ -109,19 +105,27 @@ def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, ex
         "cell fits. Never produce a number or date the cell does not contain."
     )
     lines.append(
-        "Call submit_value_resolution with action = map or ask_human, to_value = the corrected value "
-        "(or null), a confidence between 0 and 1, and a short rationale."
+        "Call submit_value_resolution with action = map or ask_human, to_value = the corrected value " "(or null)."
     )
     return "\n".join(lines)
 
 
 class ValueResolver:
-    def __init__(self, provider: LLMProvider, field_parser: Optional[FieldParser] = None):
+    def __init__(
+        self,
+        provider: LLMProvider,
+        field_parser: Optional[FieldParser] = None,
+        max_tokens: int = RESOLVER_MAX_TOKENS,
+    ):
         self._provider = provider
+        self._max_tokens = max_tokens
         self._parser = field_parser or FieldParser()
 
     def resolve(self, sheet_name: str, field: Dict[str, Any], bad_value: Any, rows: int) -> Optional[ValueResolution]:
         bad_text = str(bad_value)
+        # A word or unit means only a person can confirm the number it stands for, so no model answer could be used.
+        if field.get("type") in _NUMBER_TYPES and any(ch.isalpha() for ch in bad_text):
+            return ValueResolution("ask_human", None)
         expected = FieldParser.expected_format(field)
         in_groups = bool(field.get("in_groups"))
 
@@ -134,14 +138,19 @@ class ValueResolver:
             if to_value is None or not to_value.strip():
                 return (
                     "On 'map', to_value must be one corrected value written as text (a range stays text like '23-26'). "
+                    "If you cannot give one, answer 'ask_human'."
                 )
-                "If you cannot give one, answer 'ask_human'."
             if to_value == bad_text:
                 return "to_value is the same as the cell value. Give a corrected value, or answer 'ask_human'."
             return self._check_value(field, bad_text, to_value, expected, in_groups)
 
         args = structured_call(
-            self._provider, _SYSTEM, _prompt(sheet_name, field, bad_text, rows, expected), _TOOL, validate=validate
+            self._provider,
+            _SYSTEM,
+            _prompt(sheet_name, field, bad_text, rows, expected),
+            _TOOL,
+            validate=validate,
+            max_tokens=self._max_tokens,
         )
         if args is None:
             return None
@@ -149,8 +158,6 @@ class ValueResolver:
         return ValueResolution(
             action=action,
             to_value=_as_text(args.get("to_value")) if action == "map" else None,
-            confidence=float(args.get("confidence", 0.0)),
-            rationale=str(args.get("rationale", "")),
         )
 
     def _check_value(
@@ -170,9 +177,4 @@ class ValueResolver:
             return f"'{to_value}' is not a valid {expected}. Give a valid value from the cell, or answer 'ask_human'."
         if not _numbers(to_value) <= _numbers_in_cell(bad_text):
             return "to_value contains a number that is not in the cell. Never invent numbers; answer 'ask_human'."
-        if field.get("type") in _NUMBER_TYPES and any(ch.isalpha() for ch in bad_text):
-            return (
-                "The cell has a word or unit, so only a human can confirm the number it stands for. "
-                "Answer 'ask_human'."
-            )
         return None

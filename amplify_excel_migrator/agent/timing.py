@@ -2,10 +2,11 @@
 
 import math
 import time
+from collections import Counter
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from amplify_excel_migrator.agent.llm.base import AssistantTurn, LLMProvider, Message, ToolSpec
+from amplify_excel_migrator.agent.llm.base import RETRY_REASON, AssistantTurn, LLMProvider, Message, ToolSpec
 
 SLOWEST_CALLS = 10
 
@@ -43,9 +44,10 @@ class TimingRecorder:
         duration_s: float,
         prompt_tokens: Optional[int],
         completion_tokens: Optional[int],
-        retry: bool,
+        retry_reason: Optional[str],
         tool_calls: int,
         error: bool = False,
+        truncated: bool = False,
     ) -> None:
         self.records.append(
             {
@@ -55,9 +57,11 @@ class TimingRecorder:
                 "duration_s": duration_s,
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
-                "retry": retry,
+                "retry": retry_reason is not None,
+                "retry_reason": retry_reason,
                 "tool_calls": tool_calls,
                 "error": error,
+                "truncated": truncated,
             }
         )
 
@@ -94,10 +98,10 @@ class TimedProvider(LLMProvider):
                 duration_s=self._recorder.now() - start,
                 prompt_tokens=prompt,
                 completion_tokens=completion,
-                # structured_call resends the earlier exchange when it retries, so history means a retry.
-                retry=len(messages) > 1,
+                retry_reason=RETRY_REASON.get(),
                 tool_calls=len(turn.tool_calls) if turn else 0,
                 error=turn is None,
+                truncated=turn.truncated if turn else False,
             )
 
 
@@ -113,19 +117,44 @@ def _token_sum(calls: List[Dict[str, Any]], key: str) -> Optional[int]:
     return sum(reported) if reported else None
 
 
+def person_waits(records: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """How long a person reviewing the run would have waited before and between prompts."""
+    prompts = sorted(
+        (r for r in records if r["type"] == "span" and r["name"] == "approval"), key=lambda r: r["start_s"]
+    )
+    gaps = [
+        after["start_s"] - (before["start_s"] + before["duration_s"]) for before, after in zip(prompts, prompts[1:])
+    ]
+    return {
+        "prompts": len(prompts),
+        "first_prompt_s": prompts[0]["start_s"] if prompts else None,
+        "total_gap_s": sum(gaps, 0.0),
+        "longest_gap_s": max(gaps, default=0.0),
+    }
+
+
 def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
     spans = [r for r in recorder.records if r["type"] == "span"]
     calls = [r for r in recorder.records if r["type"] == "llm"]
 
     by_stage: Dict[str, Dict[str, Any]] = {}
     for span in spans:
-        entry = by_stage.setdefault(span["name"], {"count": 0, "total_s": 0.0, "llm_s": 0.0})
+        entry = by_stage.setdefault(
+            span["name"], {"count": 0, "total_s": 0.0, "llm_s": 0.0, "calls": 0, "completion_tokens": None}
+        )
         entry["count"] += 1
         entry["total_s"] += span["duration_s"]
+    retry_reasons: Counter = Counter()
     for call in calls:
         stage_name = call["stage"].rsplit("/", 1)[-1]
+        if call["retry_reason"] is not None:
+            retry_reasons[(stage_name, call["retry_reason"])] += 1
         if stage_name in by_stage:
-            by_stage[stage_name]["llm_s"] += call["duration_s"]
+            entry = by_stage[stage_name]
+            entry["llm_s"] += call["duration_s"]
+            entry["calls"] += 1
+            if call["completion_tokens"] is not None:
+                entry["completion_tokens"] = (entry["completion_tokens"] or 0) + call["completion_tokens"]
 
     durations = sorted(c["duration_s"] for c in calls)
     llm_s = sum(durations)
@@ -152,8 +181,13 @@ def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
             "completion_tokens": _token_sum(calls, "completion_tokens"),
             "reasks": sum(1 for c in calls if c["retry"]),
             "errors": sum(1 for c in calls if c["error"]),
+            "retry_reasons": [
+                {"stage": stage, "reason": reason, "count": count}
+                for (stage, reason), count in retry_reasons.most_common()
+            ],
             "slowest": sorted(calls, key=lambda c: c["duration_s"], reverse=True)[:SLOWEST_CALLS],
         },
+        "person_waits": person_waits(recorder.records),
         "records": recorder.records,
     }
 
@@ -182,7 +216,20 @@ def format_summary(summary: Dict[str, Any]) -> str:
         "Stages (inclusive of nested stages and the LLM time inside them):",
     ]
     for name, entry in sorted(summary["by_stage"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
-        lines.append(f"  {name:<20} {entry['count']:>5}x  {entry['total_s']:>8.1f}s  (LLM {entry['llm_s']:.1f}s)")
+        line = f"  {name:<20} {entry['count']:>5}x  {entry['total_s']:>8.1f}s  (LLM {entry['llm_s']:.1f}s)"
+        if entry["calls"] and entry["completion_tokens"] is not None:
+            line += f"  {entry['calls']} calls, mean answer {entry['completion_tokens'] / entry['calls']:.0f} tok"
+        lines.append(line)
+    waits = summary["person_waits"]
+    if waits["prompts"]:
+        lines.append(
+            f"Waits: first prompt after {waits['first_prompt_s']:.1f}s; {waits['prompts']} prompts, "
+            f"between them {waits['total_gap_s']:.1f}s in total, longest {waits['longest_gap_s']:.1f}s"
+        )
+    if calls["retry_reasons"]:
+        lines.append("Retry reasons:")
+        for r in calls["retry_reasons"]:
+            lines.append(f"  {r['stage'] or '-'}: {r['count']}x {r['reason']}")
     if calls["slowest"]:
         lines.append("Slowest LLM calls:")
         for c in calls["slowest"][:5]:

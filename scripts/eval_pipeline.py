@@ -18,8 +18,10 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
+from amplify_excel_migrator.agent.llm.base import RETRY_REASON
 from amplify_excel_migrator.agent.models import AgentEvent
 from amplify_excel_migrator.agent.pipeline import PreparationPipeline
+from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
@@ -54,6 +56,24 @@ class _TimedPacedProvider(_PacedProvider):
     def generate(self, system, messages, tools):
         with self._recorder.stage("pace", kind="pacing"):
             time.sleep(self._delay)
+        return self._inner.generate(system, messages, tools)
+
+
+class PromptRecorder:
+    """Saves the first attempt of every FK and value question, to replay them against a model server later."""
+
+    def __init__(self, inner: Any, recorder: TimingRecorder, path: str):
+        self._inner = inner
+        self._recorder = recorder
+        self._path = path
+        open(path, "w", encoding="utf-8").close()
+
+    def generate(self, system, messages, tools):
+        stage = self._recorder.current_stage()
+        if stage in ("fk", "value") and RETRY_REASON.get() is None:
+            line = {"stage": stage, "system": system, "user": messages[0].content, "tool": vars(tools[0])}
+            with open(self._path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(line, ensure_ascii=False) + "\n")
         return self._inner.generate(system, messages, tools)
 
 
@@ -118,6 +138,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--turn-delay", type=float, default=0.0)
     p.add_argument("--out", default="scripts/pipeline_output.json")
     p.add_argument("--ground-truth", default="evals/header_ground_truth.yaml")
+    p.add_argument(
+        "--save-prompts",
+        metavar="FILE",
+        help="Write each first FK and value prompt to FILE as JSON lines. They hold real record names: never commit them.",
+    )
     p.add_argument(
         "--answer",
         action="append",
@@ -185,11 +210,15 @@ def main() -> None:
     orchestrator.set_sheets(workbook.sheets())
 
     recorder = TimingRecorder()
-    provider: Any = TimedProvider(build_provider(args), recorder)
+    model_provider: Any = build_provider(args)
+    if args.save_prompts:
+        model_provider = PromptRecorder(model_provider, recorder, args.save_prompts)
+    provider: Any = TimedProvider(model_provider, recorder)
     if args.turn_delay > 0:
         # Outside the timed call so the pacing sleep is not counted as model latency.
         provider = _TimedPacedProvider(provider, args.turn_delay, recorder)
 
+    max_tokens = args.max_tokens or RESOLVER_MAX_TOKENS
     events: List[Dict[str, Any]] = []
     reviewer = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)
     pipeline = PreparationPipeline(
@@ -199,10 +228,10 @@ def main() -> None:
         approval_handler=reviewer,
         schema_provider=schema_provider,
         event_sink=lambda e: events.append(stamp_event(e, recorder)),
-        header_resolver=HeaderResolver(provider),
-        fk_resolver=FkResolver(provider),
-        missing_required_resolver=MissingRequiredResolver(provider),
-        value_resolver=ValueResolver(provider),
+        header_resolver=HeaderResolver(provider, max_tokens=max_tokens),
+        fk_resolver=FkResolver(provider, max_tokens=max_tokens),
+        missing_required_resolver=MissingRequiredResolver(provider, max_tokens=max_tokens),
+        value_resolver=ValueResolver(provider, max_tokens=max_tokens),
         max_rounds=args.max_rounds,
         timing=recorder,
     )

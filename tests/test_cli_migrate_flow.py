@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 
 from amplify_excel_migrator.cli.commands import run_interactive_migration
 from amplify_excel_migrator.migration.models import (
+    FkLink,
     MigrationPlan,
     MigrationResult,
     RecordFailure,
@@ -143,3 +144,41 @@ def test_exports_failures_when_confirmed(mock_input):
 
         mock_tracker_cls.from_failures_by_sheet.assert_called_once()
         tracker_instance.export_to_excel.assert_called_once_with("/path/to/data.xlsx")
+
+
+def _run_with_links(fk_links, answer):
+    plan = _ready_plan("Reporter")
+    plan.fk_links = fk_links
+    orchestrator = MagicMock()
+    orchestrator.build_plan.return_value = MigrationPlan(sheets=[plan])
+    orchestrator.execute.return_value = MigrationResult(sheets=[], total_success=0)
+    with patch("builtins.input", side_effect=answer):
+        run_interactive_migration(orchestrator, MagicMock(), "/path/to/data.xlsx")
+
+
+def test_linked_values_are_printed_before_the_upload_question(capsys):
+    seen_at_question = []
+
+    def answer(prompt):
+        seen_at_question.append(capsys.readouterr().out)
+        return "no"
+
+    _run_with_links([FkLink("photographer", "meron segev", "Meron Segev", 12)], answer)
+
+    assert "Values in Reporter linked to a record spelled differently:" in seen_at_question[0]
+    assert "  photographer: 'meron segev' → 'Meron Segev' (12 rows)" in seen_at_question[0]
+
+
+def test_no_linked_values_prints_no_list(capsys):
+    _run_with_links([], lambda prompt: "no")
+
+    assert "linked" not in capsys.readouterr().out
+
+
+def test_all_linked_values_are_listed(capsys):
+    links = [FkLink("photographer", f"name {i}", f"Name {i}", 1) for i in range(120)]
+
+    _run_with_links(links, lambda prompt: "no")
+
+    out = capsys.readouterr().out
+    assert all(str(link) in out for link in links)

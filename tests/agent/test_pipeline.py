@@ -97,7 +97,7 @@ def test_reconcile_rejects_rename_onto_field_a_column_already_covers():
         approval_handler=approval,
         schema_provider=schema_provider,
         event_sink=lambda e: None,
-        header_resolver=FakeHeaderResolver([HeaderMapping("Notes", "reporterId", 0.9, "wrong")]),
+        header_resolver=FakeHeaderResolver([HeaderMapping("Notes", "reporterId")]),
         fk_resolver=None,
     )
 
@@ -111,7 +111,7 @@ def test_reconcile_rejects_rename_onto_field_a_column_already_covers():
 def test_reconcile_renames_approved_header():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"By": ["u1"], "count": [3]})})
     approval = ApprovingHandler()
-    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId", 0.8, "author")])
+    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId")])
     pipe = _pipeline(wb, approval, resolver)
 
     unresolved = pipe._reconcile_headers()
@@ -124,7 +124,7 @@ def test_reconcile_renames_approved_header():
 def test_reconcile_records_unresolved_header():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"Mystery": ["x"], "count": [3]})})
     approval = ApprovingHandler()
-    resolver = FakeHeaderResolver([HeaderMapping("Mystery", None, 0.0, "no idea")])
+    resolver = FakeHeaderResolver([HeaderMapping("Mystery", None)])
     pipe = _pipeline(wb, approval, resolver)
 
     unresolved = pipe._reconcile_headers()
@@ -136,7 +136,7 @@ def test_reconcile_records_unresolved_header():
 def test_reconcile_drops_mapping_to_nonexistent_field():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"By": ["u1"], "count": [3]})})
     approval = ApprovingHandler()
-    resolver = FakeHeaderResolver([HeaderMapping("By", "notAField", 0.9, "wrong")])
+    resolver = FakeHeaderResolver([HeaderMapping("By", "notAField")])
     pipe = _pipeline(wb, approval, resolver)
 
     unresolved = pipe._reconcile_headers()
@@ -224,7 +224,7 @@ def test_resolve_loop_maps_fk_group():
     clean = _plan("Observation", [])
     orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", candidates)]), clean])
     approval = ApprovingValueHandler()
-    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")])
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat")])
     pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, lambda e: None, None, fk)
     pipe._needs_create, pipe._needs_human = [], []
 
@@ -277,7 +277,7 @@ def test_fk_no_output_is_recorded_once_across_rounds():
     other = _fk_failure("reporter", "Dror G", _DROR)
     # Mapping the second value is progress, so a second round runs with "Drorr" still failing.
     orch = FakeOrchestrator([_plan("Observation", [drorr, other]), _plan("Observation", [drorr])])
-    resolutions = [None, FkResolution("map", "Dror Gilat", 0.9, "short")]
+    resolutions = [None, FkResolution("map", "Dror Gilat")]
     pipe, _, _, fk = _no_output_pipeline(orch, resolutions, values=("Drorr", "Dror G"))
 
     pipe._resolve_failures()
@@ -292,7 +292,7 @@ def test_resolve_loop_records_create_and_stops():
     failing = _plan("Observation", [_fk_failure("reporter", "New Person", candidates)])
     orch = FakeOrchestrator([failing])  # same plan every round → stall guard must stop it
     approval = ApprovingValueHandler()
-    fk = FakeFkResolver([FkResolution("create", None, 0.9, "new"), FkResolution("create", None, 0.9, "new")])
+    fk = FakeFkResolver([FkResolution("create", None), FkResolution("create", None)])
     pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, lambda e: None, None, fk)
     pipe._needs_create, pipe._needs_human = [], []
 
@@ -354,7 +354,7 @@ def test_run_end_to_end_uploads_when_clean():
 def test_reconcile_emits_header_resolution_event():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"By": ["u1"], "count": [3]})})
     approval = ApprovingHandler()
-    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId", 0.8, "author")])
+    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId")])
     events = []
     pipe = PreparationPipeline(
         provider=None,
@@ -372,9 +372,7 @@ def test_reconcile_emits_header_resolution_event():
     header_events = [e for e in events if e.kind == "header_resolution"]
     assert len(header_events) == 1
     assert header_events[0].payload["sheet"] == "Observation"
-    assert header_events[0].payload["mappings"] == [
-        {"header": "By", "field": "byUserId", "confidence": 0.8, "rationale": "author"}
-    ]
+    assert header_events[0].payload["mappings"] == [{"header": "By", "field": "byUserId"}]
 
 
 def test_resolve_loop_emits_fk_resolution_event():
@@ -383,7 +381,7 @@ def test_resolve_loop_emits_fk_resolution_event():
     clean = _plan("Observation", [])
     orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", candidates)]), clean])
     approval = ApprovingValueHandler()
-    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")])
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat")])
     events = []
     pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, events.append, None, fk)
     pipe._needs_create, pipe._needs_human = [], []
@@ -411,9 +409,7 @@ def test_same_row_count_with_changed_failures_keeps_resolving():
         ]
     )
     approval = ApprovingValueHandler()
-    fk = FakeFkResolver(
-        [FkResolution("map", "Dror Gilat", 0.7, "typo"), FkResolution("map", "Dror Gilat", 0.7, "word order")]
-    )
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat"), FkResolution("map", "Dror Gilat")])
     pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, lambda e: None, None, fk)
     pipe._needs_create, pipe._needs_human = [], []
 
@@ -428,7 +424,7 @@ def test_unchanged_failures_stop_the_loop_even_after_an_applied_fix():
     candidates = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
     orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", candidates)])])
     approval = ApprovingValueHandler()
-    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")])  # a 2nd call would IndexError
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat")])  # a 2nd call would IndexError
     pipe = PreparationPipeline(None, orch, wb, approval, _schema_provider, lambda e: None, None, fk)
     pipe._needs_create, pipe._needs_human = [], []
 
@@ -526,9 +522,7 @@ def test_default_fills_blank_cells_of_existing_column():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"], "Count": [3, None]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")]), _plan("Observation", [])])
     approval = AnsweringHandler()
-    resolver = FakeMissingRequiredResolver(
-        {"count": MissingRequiredResolution("default", 1, 0.8, "a sighting counts at least one")}
-    )
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1)})
 
     _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
 
@@ -541,7 +535,7 @@ def test_default_fills_blank_cells_of_existing_column():
 def test_resolver_sees_the_schema_field_and_sample_rows_without_blanks():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")]), _plan("Observation", [])])
-    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1, 0.8, "x")})
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1)})
 
     _missing_pipeline(wb, orch, AnsweringHandler(), resolver)._resolve_failures()
 
@@ -555,16 +549,14 @@ def test_fk_without_column_asks_human_and_adds_the_column():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
     approval = AnsweringHandler(answers=[" Sharks "])
-    resolver = FakeMissingRequiredResolver(
-        {"groupId": MissingRequiredResolution("ask_human", None, 0.9, "no data to infer a group from")}
-    )
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None)})
 
     _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
 
     assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
     (question,) = approval.seen_questions
     assert "required field 'groupId'" in question
-    assert "Group" in question and "no data to infer a group from" in question
+    assert "Group" in question
     assert approval.seen_value_mapping_proposals == []  # the human's own answer needs no second approval
 
 
@@ -572,7 +564,7 @@ def test_human_answer_fills_blanks_in_existing_column():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"], "Group": ["Rays", None]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
     approval = AnsweringHandler(answers=["Sharks"])
-    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "x")})
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None)})
 
     _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
 
@@ -583,7 +575,7 @@ def test_rejected_default_is_recorded_and_not_applied():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"], "Count": [None]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("count")])])
     approval = AnsweringHandler(approve=lambda mapping: False)
-    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 0, 0.4, "guess")})
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 0)})
     pipe = _missing_pipeline(wb, orch, approval, resolver)
 
     pipe._resolve_failures()
@@ -610,7 +602,7 @@ def test_blank_human_answer_is_recorded_not_filled():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")])])
     approval = AnsweringHandler(answers=["   "])
-    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "x")})
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None)})
     pipe = _missing_pipeline(wb, orch, approval, resolver)
 
     pipe._resolve_failures()
@@ -636,7 +628,7 @@ def test_unknown_field_is_recorded_without_calling_the_resolver():
 def test_missing_required_resolution_and_human_answer_events_are_emitted():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
-    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "why")})
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None)})
     events = []
 
     _missing_pipeline(wb, orch, AnsweringHandler(answers=["Sharks"]), resolver, events)._resolve_failures()
@@ -648,7 +640,6 @@ def test_missing_required_resolution_and_human_answer_events_are_emitted():
         "field": "groupId",
         "action": "ask_human",
         "value": None,
-        "rationale": "why",
     }
     (answer,) = [e.payload for e in events if e.kind == "human_answer"]
     assert answer["column"] == "group" and answer["answer"] == "Sharks"
@@ -669,8 +660,8 @@ def test_missing_field_is_attempted_once_across_rounds():
         ]
     )
     approval = AnsweringHandler(approve=lambda mapping: mapping.from_value is not None)
-    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 0, 0.4, "guess")})
-    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")])
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 0)})
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat")])
     pipe = _missing_pipeline(wb, orch, approval, resolver, fk_resolver=fk)
 
     pipe._resolve_failures()
@@ -724,8 +715,8 @@ def test_rejected_fk_mapping_is_proposed_once_across_rounds():
         ]
     )
     approval = AnsweringHandler(approve=lambda mapping: mapping.from_value is None)
-    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1, 0.8, "x")})
-    fk = FakeFkResolver([FkResolution("map", "Dror Gilat", 0.7, "typo")] * 2)
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1)})
+    fk = FakeFkResolver([FkResolution("map", "Dror Gilat")] * 2)
     pipe = _missing_pipeline(wb, orch, approval, resolver, fk_resolver=fk)
 
     pipe._resolve_failures()
@@ -740,7 +731,7 @@ def test_default_for_a_required_fk_is_replaced_by_a_question():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a", "b"]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
     approval = AnsweringHandler(answers=["Sharks"])
-    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("default", "Sharks", 0.5, "x")})
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("default", "Sharks")})
 
     pipe = _missing_pipeline(wb, orch, approval, resolver)
     pipe._resolve_failures()
@@ -763,7 +754,7 @@ def test_no_resolver_output_for_a_required_fk_still_asks_the_human():
     assert wb.sheets()["Observation"]["group"].tolist() == ["Sharks", "Sharks"]
 
 
-from amplify_excel_migrator.agent.resolvers.value import ValueResolution
+from amplify_excel_migrator.agent.resolvers.value import ValueResolution, ValueResolver
 
 
 def _vf(name, type_, **kw):
@@ -825,12 +816,12 @@ def _value_pipeline(wb, orch, approval, resolver, events=None, max_failure_group
     return pipe
 
 
-def _ask(rationale="unclear"):
-    return ValueResolution("ask_human", None, 0.9, rationale)
+def _ask():
+    return ValueResolution("ask_human", None)
 
 
 def _fix(value):
-    return ValueResolution("map", value, 0.9, "unit")
+    return ValueResolution("map", value)
 
 
 def _failing_then_clean(*failures):
@@ -1114,7 +1105,7 @@ def test_custom_type_field_is_never_a_rename_target():
 
 def test_name_match_with_daypart_values_is_offered_for_renaming():
     df = pd.DataFrame({"Time": ["Light", "Morning", "Night"]})
-    pipe, wb, approval, resolver = _time_pipeline(df, [HeaderMapping("Time", "timeSpecifier", 0.9, "dayparts")])
+    pipe, wb, approval, resolver = _time_pipeline(df, [HeaderMapping("Time", "timeSpecifier")])
 
     pipe._reconcile_headers()
 
@@ -1146,7 +1137,7 @@ def test_all_empty_name_matched_column_is_not_flagged():
 @pytest.mark.parametrize("target", ["time", None])
 def test_mismatched_column_mapped_back_or_to_nothing_is_kept(target):
     df = pd.DataFrame({"Time": ["Light", "Morning", "Night"]})
-    pipe, wb, approval, _ = _time_pipeline(df, [HeaderMapping("Time", target, 0.5, "keep")])
+    pipe, wb, approval, _ = _time_pipeline(df, [HeaderMapping("Time", target)])
 
     unresolved = pipe._reconcile_headers()
 
@@ -1212,7 +1203,7 @@ def test_run_with_timing_records_stage_spans():
 def test_rename_approval_is_nested_under_headers():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"By": ["u1"], "count": [1]})})
     recorder = TimingRecorder()
-    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId", 0.8, "author")])
+    resolver = FakeHeaderResolver([HeaderMapping("By", "byUserId")])
     _timed_pipeline(wb, UploadingOrchestrator([_clean_ready_plan()], 1), recorder, header_resolver=resolver).run()
 
     assert "headers/approval" in _span_stages(recorder)
@@ -1222,7 +1213,7 @@ def test_resolver_stage_spans_wrap_fk_and_its_approval():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["x"], "count": [1]})})
     plans = [_plan("Observation", [_fk_failure("byUserId", "x", ["u1"])]), _clean_ready_plan()]
     recorder = TimingRecorder()
-    fk = FakeFkResolver([FkResolution("map", "u1", 0.7, "typo")])
+    fk = FakeFkResolver([FkResolution("map", "u1")])
     _timed_pipeline(wb, UploadingOrchestrator(plans, 1), recorder, fk_resolver=fk).run()
 
     stages = _span_stages(recorder)
@@ -1250,7 +1241,7 @@ def test_spans_unwound_when_resolver_raises():
 def _run_missing_required(recorder):
     wb = WorkbookEditor({"Observation": pd.DataFrame({"code": ["a"]})})
     orch = FakeOrchestrator([_plan("Observation", [_missing_failure("group")]), _plan("Observation", [])])
-    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None, 0.9, "why")})
+    resolver = FakeMissingRequiredResolver({"groupId": MissingRequiredResolution("ask_human", None)})
     events = []
     pipe = _missing_pipeline(wb, orch, AnsweringHandler(answers=["Sharks"]), resolver, events)
     pipe.timing = recorder
@@ -1290,3 +1281,73 @@ def test_value_resolution_runs_inside_a_value_timing_span():
 
     assert "value" in _span_stages(recorder)
     assert "value/approval" in _span_stages(recorder)
+
+
+def _keys(payload):
+    if isinstance(payload, dict):
+        return set(payload) | {k for v in payload.values() for k in _keys(v)}
+    if isinstance(payload, list):
+        return {k for v in payload for k in _keys(v)}
+    return set()
+
+
+def test_events_carry_no_rationale():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"By": ["u1"], "reporterId": ["Drorr"], "count": [1]})})
+    orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", _DROR)]), _plan("Observation", [])])
+
+    class Handler(ApprovingValueHandler):
+        def review_renames(self, proposal):
+            return ApprovalResult(approved_ids=[r.id for r in proposal.renames])
+
+    events = []
+    pipe = PreparationPipeline(
+        None,
+        orch,
+        wb,
+        Handler(),
+        _schema_provider,
+        events.append,
+        FakeHeaderResolver([HeaderMapping("By", "byUserId")]),
+        FakeFkResolver([FkResolution("map", "Dror Gilat")]),
+    )
+
+    pipe._reconcile_headers()
+    pipe._resolve_failures()
+
+    kinds = {e.kind for e in events}
+    assert {"header_resolution", "rename_proposal", "fk_resolution", "value_mapping_proposal"} <= kinds
+    assert not any("rationale" in _keys(e.payload) for e in events)
+
+
+def test_missing_value_question_gives_no_reason():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"count": [None, None]})})
+    orch = FakeOrchestrator(
+        [_plan("Observation", [_missing_failure("count"), _missing_failure("count")]), _plan("Observation", [])]
+    )
+    approval = AnsweringHandler(answers=["3"])
+    resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("ask_human", None)})
+
+    _missing_pipeline(wb, orch, approval, resolver)._resolve_failures()
+
+    assert approval.seen_questions == [
+        "Sheet 'Observation': required field 'count' is empty in 2 row(s) and has no safe default. "
+        "It is of type Int. What value should fill it?"
+    ]
+
+
+def test_number_cell_with_a_unit_is_recorded_as_ask_human():
+    class ExplodingProvider:
+        def generate(self, system, messages, tools):
+            raise AssertionError("the model must not be called")
+
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Temperature": ["23C"]})})
+    events = []
+    approval = AnsweringHandler(answers=["23"])
+    orch = _failing_then_clean(_parse_failure(("temperature", "23C")))
+    pipe = _value_pipeline(wb, orch, approval, ValueResolver(ExplodingProvider()), events=events)
+
+    pipe._resolve_failures()
+
+    (event,) = [e.payload for e in events if e.kind == "value_resolution"]
+    assert event["action"] == "ask_human"
+    assert len(approval.seen_questions) == 1

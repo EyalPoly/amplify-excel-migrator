@@ -121,6 +121,12 @@ amplify-migrator migrate
 
 You'll only be prompted for your password (for security, passwords are never cached).
 
+A foreign-key value that differs from exactly one existing record only in capitals, spacing or invisible characters
+(`meron  segev` for `Meron Segev`) is linked to that record. Before the upload question for a sheet, every such pair
+is listed with its row count (`photographer: 'meron segev' → 'Meron Segev' (12 rows)`). If two or more records match,
+the row fails as before. Matching cannot be turned off, so read the list: a case-sensitive code such as `ab1` is linked
+to `AB1` if that is the only match.
+
 ### Programmatic API (advanced)
 
 The migration core is also usable as a library. `MigrationOrchestrator.build_plan()` returns an
@@ -182,15 +188,24 @@ approve, or — when no default is safe, and always for a foreign key, a date or
 value. The model also maps each distinct bad cell value (an enum value such as `Alive`, a number such as
 `23-26°`, a malformed time or URL) to one the parser accepts, but only by re-expressing what the cell already
 says: it never produces a number or date the cell doesn't contain, and never clears a cell. A value with no
-valid reading, or any value with a unit or word in a number cell, is asked of you instead. A column whose name
+valid reading is asked of you instead. A number cell with a unit or word in it is asked of you directly, without
+calling the model. A column whose name
 matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
+The model gives no explanation or confidence with a proposal, which keeps its answers short: you judge the old and new value.
+Each answer is capped at 600 output tokens (at least 4000 on `ClaudeProvider`, whose thinking counts against the cap). A cut-off
+answer is asked again once, from scratch, and each cut-off is logged as a warning. If your model needs more, such as a thinking model, pass `max_tokens` to the
+resolvers, or `--max-tokens` to `eval_pipeline.py`.
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
+A foreign-key value that differs from one record only in capitals, spacing or invisible characters never reaches the model: it is
+linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed (the conversational agent emits the same event).
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
+`--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.
+`scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
 Ollama's `/v1` endpoint (override with `--model` and `--reasoning-effort`; `--reasoning-effort omit` leaves the parameter out for backends that reject it). The context size (`num_ctx`) must be baked
 into the model, because `/v1` cannot set it.
@@ -198,7 +213,7 @@ into the model, because `/v1` cannot set it.
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
 to the output JSON under `timing`: total wall-clock split into LLM time, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
 and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
-`final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call) and failed calls. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
+`final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call, with the reason for each) and failed calls. Each stage with model calls also shows how many and their mean answer length, and a `Waits` line shows what a person reviewing would have waited: time to the first prompt, and the total and longest gap between prompts. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
 
 #### Local model
@@ -284,7 +299,7 @@ Admin Password: ********
 - **Custom types and enums** - Full support for Amplify custom types with automatic conversion
 - **Value checks in the dry run** - Enum values and `AWSTime`/`AWSURL`/`AWSEmail` formats are checked before upload, so a bad value fails the dry run (including plain `migrate`) instead of the upload
 - **Duplicate detection** - Automatically skips existing records to prevent duplicates
-- **Foreign key resolution** - Automatic relationship handling with pre-fetching for performance
+- **Foreign key resolution** - Automatic relationship handling with pre-fetching for performance; differences in capitals or spacing are linked and listed before upload
 
 ### AWS Integration
 - **Configuration caching** - Save your setup, reuse it for multiple migrations
