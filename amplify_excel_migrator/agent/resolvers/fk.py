@@ -1,6 +1,7 @@
 """FK resolver: decide how to handle a foreign-key value that matches no existing entity."""
 
 import json
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
@@ -42,6 +43,8 @@ class FkResolver:
         self._provider = provider
         self._max_tokens = max_tokens
         self._resolutions: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], FkResolution] = {}
+        self._lock = threading.Lock()
+        self._in_flight: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], threading.Event] = {}
 
     def resolve(
         self,
@@ -55,9 +58,30 @@ class FkResolver:
             json.dumps(bad_value, default=str),
             frozenset((c["name"], c["id"]) for c in closest_existing),
         )
-        if key in self._resolutions:
-            return self._resolutions[key]
+        while True:
+            with self._lock:
+                if key in self._resolutions:
+                    return self._resolutions[key]
+                in_flight = self._in_flight.get(key)
+                if in_flight is None:
+                    in_flight = self._in_flight[key] = threading.Event()
+                    break
+            # A waiter re-checks the cache afterwards, so a failed answer is never remembered.
+            in_flight.wait()
+        try:
+            resolution = self._ask(sheet_name, column, bad_value, closest_existing)
+            if resolution is not None:
+                with self._lock:
+                    self._resolutions[key] = resolution
+            return resolution
+        finally:
+            with self._lock:
+                del self._in_flight[key]
+            in_flight.set()
 
+    def _ask(
+        self, sheet_name: str, column: str, bad_value: Any, closest_existing: List[Dict[str, Any]]
+    ) -> Optional[FkResolution]:
         names = {c["name"] for c in closest_existing}
         user = json.dumps(
             {"sheet": sheet_name, "column": column, "value": bad_value, "candidates": closest_existing},
@@ -74,9 +98,4 @@ class FkResolver:
         args = structured_call(self._provider, _SYSTEM, user, _TOOL, validate=validate, max_tokens=self._max_tokens)
         if args is None:
             return None
-        resolution = FkResolution(
-            action=args["action"],
-            to_value=args.get("to_value"),
-        )
-        self._resolutions[key] = resolution
-        return resolution
+        return FkResolution(action=args["action"], to_value=args.get("to_value"))
