@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -92,7 +93,7 @@ def test_summarize_aggregates():
     assert calls["prompt_tokens"] == 30
     assert summary["by_stage"]["build_plan"]["count"] == 2
     assert calls["slowest"][0]["duration_s"] == 3.0
-    assert summary["llm_vs_local"] == {"llm_s": 6.0, "local_s": 1.0, "pacing_s": 0.0, "other_s": 0.0}
+    assert summary["llm_vs_local"] == {"waiting_s": 6.0, "local_s": 1.0, "pacing_s": 0.0, "other_s": 0.0}
     assert summary["total_s"] == 7.0
 
 
@@ -225,7 +226,7 @@ def test_local_time_excludes_llm_and_pacing_inside_spans():
         _call(rec, clock, 4.0)
     clock.advance(1.0)  # outside any span
     summary = summarize(rec)
-    assert summary["llm_vs_local"] == {"llm_s": 4.0, "local_s": 2.0, "pacing_s": 3.0, "other_s": 1.0}
+    assert summary["llm_vs_local"] == {"waiting_s": 4.0, "local_s": 2.0, "pacing_s": 3.0, "other_s": 1.0}
     parts = summary["llm_vs_local"]
     assert sum(parts.values()) == pytest.approx(summary["total_s"])
 
@@ -321,3 +322,64 @@ def test_timed_provider_records_a_cut_off():
     TimedProvider(FakeInner(clock), rec).generate("s", [UserMessage(content="x")], [])
 
     assert [r["truncated"] for r in _llm_records(rec)] == [True, False]
+
+
+def _in_thread(fn):
+    thread = threading.Thread(target=fn)
+    thread.start()
+    thread.join(5)
+
+
+def test_attributed_background_call_keeps_the_main_stage_untouched():
+    rec, clock = _recorder()
+    seen = {}
+
+    def background():
+        with rec.attributed("fk"):
+            with rec.stage("pace", kind="pacing"):
+                clock.advance(1.0)
+            _call(rec, clock, 2.0)
+            seen["stage"] = rec.current_stage()
+
+    with rec.stage("value"):
+        _in_thread(background)
+        assert rec.current_stage() == "value"
+    (span,) = [r for r in rec.records if r["type"] == "span" and r["name"] == "pace"]
+    (call,) = [r for r in rec.records if r["type"] == "llm"]
+    (main_span,) = [r for r in rec.records if r["type"] == "span" and r["name"] == "value"]
+    assert (span["stage"], span["background"]) == ("fk/pace", True)
+    assert (call["stage"], call["background"]) == ("fk", True)
+    assert main_span["background"] is False
+    assert seen["stage"] == "fk"
+
+
+def test_foreground_records_are_not_background():
+    rec, clock = _recorder()
+    with rec.stage("fk"):
+        _call(rec, clock, 1.0)
+    assert [r["background"] for r in rec.records] == [False, False]
+
+
+def test_overlapping_background_calls_do_not_distort_the_split():
+    rec, clock = _recorder()
+    with rec.stage("fk"):
+        clock.advance(6.0)  # local work
+
+        def background():
+            for _ in range(2):
+                rec.record_call(0.0, 8.0, 1, 1, None, 1)
+
+        _in_thread(background)
+        with rec.stage("wait", kind="waiting"):
+            clock.advance(4.0)
+    summary = summarize(rec)
+    parts = summary["llm_vs_local"]
+    assert parts == {"waiting_s": 4.0, "local_s": 6.0, "pacing_s": 0.0, "other_s": 0.0}
+    assert summary["calls"]["total_s"] == 16.0
+    assert sum(parts.values()) == pytest.approx(summary["total_s"])
+
+
+def test_summary_wording_for_waiting_on_the_model():
+    rec, clock = _recorder()
+    _call(rec, clock, 1.0)
+    assert "waiting on model" in format_summary(summarize(rec))

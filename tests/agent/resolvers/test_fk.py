@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from amplify_excel_migrator.agent.llm.base import AssistantTurn, ToolCall
@@ -134,3 +136,78 @@ def test_extra_keys_from_the_model_are_ignored():
     args = {"action": "map", "to_value": "Dror Gilat", "confidence": 0.7, "rationale": "typo"}
     res = FkResolver(OneCallProvider(args)).resolve("Observation", "reporter", "Drorr Gilat", CANDIDATES)
     assert res == FkResolution("map", "Dror Gilat")
+
+
+class GatedProvider:
+    """Blocks inside generate until released, so a test can hold a call in flight."""
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = 0
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self._lock = threading.Lock()
+
+    def generate(self, system, messages, tools):
+        with self._lock:
+            self.calls += 1
+            outcome = self.outcomes.pop(0)
+        self.entered.set()
+        assert self.release.wait(5)
+        if isinstance(outcome, Exception):
+            raise outcome
+        calls = [] if outcome is None else [ToolCall(id="1", name="submit_fk_resolution", arguments=outcome)]
+        return AssistantTurn(text="", tool_calls=calls)
+
+
+def _resolve_in_thread(resolver, column, results, key):
+    def run():
+        try:
+            results[key] = resolver.resolve("Observation", column, "Drorr", CANDIDATES)
+        except Exception as error:  # noqa: BLE001
+            results[key] = error
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def _start_second_after_first_is_in_flight(provider, resolver, results):
+    first = _resolve_in_thread(resolver, "reporter", results, "first")
+    assert provider.entered.wait(5)
+    second = _resolve_in_thread(resolver, "photographer", results, "second")
+    return first, second
+
+
+def test_same_question_in_flight_is_sent_once():
+    provider = GatedProvider([{"action": "map", "to_value": "Dror Gilat"}])
+    resolver, results = FkResolver(provider), {}
+    first, second = _start_second_after_first_is_in_flight(provider, resolver, results)
+    provider.release.set()
+    first.join(5)
+    second.join(5)
+    assert provider.calls == 1
+    assert results["first"] == results["second"] == FkResolution(action="map", to_value="Dror Gilat")
+
+
+def test_failed_in_flight_answer_gives_the_next_column_its_own_try():
+    provider = GatedProvider([None, None, {"action": "map", "to_value": "Dror Gilat"}])
+    resolver, results = FkResolver(provider), {}
+    first, second = _start_second_after_first_is_in_flight(provider, resolver, results)
+    provider.release.set()
+    first.join(5)
+    second.join(5)
+    assert results["first"] is None
+    assert results["second"] == FkResolution(action="map", to_value="Dror Gilat")
+    assert provider.calls == 3
+
+
+def test_raising_in_flight_call_releases_the_waiter():
+    provider = GatedProvider([RuntimeError("down"), {"action": "create", "to_value": None}])
+    resolver, results = FkResolver(provider), {}
+    first, second = _start_second_after_first_is_in_flight(provider, resolver, results)
+    provider.release.set()
+    first.join(5)
+    second.join(5)
+    assert isinstance(results["first"], RuntimeError)
+    assert results["second"] == FkResolution(action="create", to_value=None)

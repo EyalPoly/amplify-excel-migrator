@@ -202,18 +202,22 @@ A foreign-key value that differs from one record only in capitals, spacing or in
 linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed (the conversational agent emits the same event).
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
+While you review a proposal, the model answers the next foreign-key and value questions in the background (`PreparationPipeline(work_ahead=N)`: the number of background requests; `0` asks each question only when it is reached, and the default is 1).
+You see the same proposals in the same order either way, and an error from the model server appears at the question it belongs to. More than 1 helps only if the server answers requests in parallel
+(`OLLAMA_NUM_PARALLEL` on Ollama); otherwise the extra requests queue. On the test GPU 4 parallel requests were only 1.24x faster than one, so the default stays 1.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 `--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.
+`--work-ahead N` sets the number of background requests (default 1; with `--turn-delay` above 0 it is capped at 1) and `--review-delay S` makes the scripted reviewer wait S seconds before each prompt, standing in for a person reading it, so the effect of working ahead shows in the `Waits` line.
 `scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
 Ollama's `/v1` endpoint (override with `--model` and `--reasoning-effort`; `--reasoning-effort omit` leaves the parameter out for backends that reject it). The context size (`num_ctx`) must be baked
 into the model, because `/v1` cannot set it.
 
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
-to the output JSON under `timing`: total wall-clock split into LLM time, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
+to the output JSON under `timing`: total wall-clock split into time waiting on the model, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
 and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
-`final_build_plan`, `upload`), LLM call latency (mean, p50, p95, max, slowest calls), token counts, re-asks (a second attempt after the model returned no valid tool call, with the reason for each) and failed calls. Each stage with model calls also shows how many and their mean answer length, and a `Waits` line shows what a person reviewing would have waited: time to the first prompt, and the total and longest gap between prompts. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
+`final_build_plan`, `upload`), LLM call latency (total, mean, p50, p95, max, slowest calls; the total can exceed the run time when calls overlap, and only the main thread's own time is split, so background calls are never subtracted), token counts, re-asks (a second attempt after the model returned no valid tool call, with the reason for each) and failed calls. Each stage with model calls also shows how many and their mean answer length, and a `Waits` line shows what a person reviewing would have waited: time to the first prompt, and the total and longest gap between prompts. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
 
 #### Local model

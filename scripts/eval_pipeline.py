@@ -14,7 +14,7 @@ import json
 import logging
 import time
 from getpass import getpass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import pandas as pd
 
@@ -27,6 +27,7 @@ from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
 from amplify_excel_migrator.agent.resolvers.value import ValueResolver
 from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
+from amplify_excel_migrator.agent.work_ahead import DEFAULT_WORK_AHEAD
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import ConfigManager
@@ -44,6 +45,41 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     load_ground_truth,
     parse_answers,
 )
+
+
+def effective_work_ahead(requested: int, turn_delay: float) -> int:
+    """Pacing sleeps before every call, so working ahead can overlap at most one request with it."""
+    return min(requested, 1) if turn_delay > 0 else requested
+
+
+class DelayedReviewer:
+    """Waits before each prompt, standing in for a person reading it, so that working ahead can be measured."""
+
+    def __init__(self, inner: Any, delay: float, sleep: Callable[[float], None] = time.sleep):
+        self._inner, self._delay, self._sleep = inner, delay, sleep
+
+    def review_renames(self, proposal: Any) -> Any:
+        self._sleep(self._delay)
+        return self._inner.review_renames(proposal)
+
+    def review_value_mappings(self, proposal: Any) -> Any:
+        self._sleep(self._delay)
+        return self._inner.review_value_mappings(proposal)
+
+    def review_upload(self, ready: Any) -> Any:
+        self._sleep(self._delay)
+        return self._inner.review_upload(ready)
+
+    def answer(self, question: str) -> str:
+        self._sleep(self._delay)
+        return self._inner.answer(question)
+
+
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
 
 
 class _TimedPacedProvider(_PacedProvider):
@@ -136,6 +172,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-tokens", type=int, default=None)
     p.add_argument("--max-rounds", type=int, default=5)
     p.add_argument("--turn-delay", type=float, default=0.0)
+    p.add_argument(
+        "--work-ahead",
+        type=_non_negative_int,
+        default=DEFAULT_WORK_AHEAD,
+        help="Background model requests while a proposal is reviewed; 0 asks each question when reached. "
+        "Capped at 1 when --turn-delay is above 0.",
+    )
+    p.add_argument(
+        "--review-delay",
+        type=float,
+        default=0.0,
+        help="Seconds the scripted reviewer waits before each prompt, to stand in for a person reading it.",
+    )
     p.add_argument("--out", default="scripts/pipeline_output.json")
     p.add_argument("--ground-truth", default="evals/header_ground_truth.yaml")
     p.add_argument(
@@ -220,7 +269,9 @@ def main() -> None:
 
     max_tokens = args.max_tokens or RESOLVER_MAX_TOKENS
     events: List[Dict[str, Any]] = []
-    reviewer = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)
+    reviewer: Any = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)
+    if args.review_delay > 0:
+        reviewer = DelayedReviewer(reviewer, args.review_delay)
     pipeline = PreparationPipeline(
         provider=provider,
         orchestrator=orchestrator,
@@ -234,6 +285,7 @@ def main() -> None:
         value_resolver=ValueResolver(provider, max_tokens=max_tokens),
         max_rounds=args.max_rounds,
         timing=recorder,
+        work_ahead=effective_work_ahead(args.work_ahead, args.turn_delay),
     )
 
     try:

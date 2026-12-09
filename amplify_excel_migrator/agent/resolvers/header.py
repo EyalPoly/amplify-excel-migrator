@@ -6,7 +6,8 @@ prompt is prose, not a JSON blob: a JSON input is echo bait — qwen 7B parrots 
 back as the tool arguments instead of filling the output schema."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
@@ -61,6 +62,7 @@ class HeaderResolver:
         unmatched_headers: List[str],
         candidate_fields: List[Dict[str, Any]],
         samples: Dict[str, List[Any]],
+        run_all: Optional[Callable[[Sequence[Callable[[], HeaderMapping]]], List[HeaderMapping]]] = None,
     ) -> List[HeaderMapping]:
         field_names = {f["name"] for f in candidate_fields}
 
@@ -72,18 +74,13 @@ class HeaderResolver:
                 return "field must be exactly one of the given schema field names, or null."
             return None
 
-        result: List[HeaderMapping] = []
-        for header in unmatched_headers:
+        def resolve_one(header: str) -> HeaderMapping:
             user = _prompt(header, samples.get(header, []), candidate_fields)
             args = structured_call(self._provider, _SYSTEM, user, _TOOL, validate=validate, max_tokens=self._max_tokens)
             if args is None:
-                result.append(HeaderMapping(header, None))
-                continue
+                return HeaderMapping(header, None)
             field = args.get("field")
-            result.append(
-                HeaderMapping(
-                    header=header,
-                    field=field if isinstance(field, str) and field else None,
-                )
-            )
-        return result
+            return HeaderMapping(header=header, field=field if isinstance(field, str) and field else None)
+
+        jobs = [partial(resolve_one, header) for header in unmatched_headers]
+        return run_all(jobs) if run_all else [job() for job in jobs]

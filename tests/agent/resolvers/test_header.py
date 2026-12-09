@@ -108,3 +108,33 @@ def test_tool_asks_for_no_rationale_or_confidence():
     assert set(provider.tool.input_schema["required"]) == {"field"}
     for word in ("rationale", "confidence"):
         assert word not in provider.system and word not in provider.user
+
+
+class ByHeaderProvider:
+    def generate(self, system, messages, tools):
+        field = "byUserId" if '"By"' in messages[0].content else "observationMethod"
+        return AssistantTurn(
+            text="", tool_calls=[ToolCall(id="1", name="submit_header_mapping", arguments={"field": field})]
+        )
+
+
+def test_headers_are_resolved_through_run_all_in_order():
+    seen = []
+
+    def run_all(jobs):
+        seen.append(len(jobs))
+        return [job() for job in reversed(jobs)][::-1]
+
+    result = HeaderResolver(ByHeaderProvider()).resolve(
+        "Observation", ["By", "Report type"], CANDIDATES, {}, run_all=run_all
+    )
+    assert seen == [2]
+    assert result == [
+        HeaderMapping(header="By", field="byUserId"),
+        HeaderMapping(header="Report type", field="observationMethod"),
+    ]
+
+
+def test_without_run_all_headers_are_resolved_directly():
+    result = HeaderResolver(ByHeaderProvider()).resolve("Observation", ["By"], CANDIDATES, {})
+    assert result == [HeaderMapping(header="By", field="byUserId")]

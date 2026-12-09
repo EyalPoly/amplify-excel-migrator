@@ -1,6 +1,7 @@
 """Wall-clock accounting for a pipeline run: nested stage spans plus one record per LLM call."""
 
 import math
+import threading
 import time
 from collections import Counter
 from contextlib import contextmanager
@@ -15,8 +16,29 @@ class TimingRecorder:
     def __init__(self, clock: Callable[[], float] = time.perf_counter):
         self._clock = clock
         self._origin = clock()
-        self._stack: List[str] = []
+        self._owner = threading.current_thread()
+        self._local = threading.local()
         self.records: List[Dict[str, Any]] = []
+
+    @property
+    def _stack(self) -> List[str]:
+        stack: Optional[List[str]] = getattr(self._local, "stack", None)
+        if stack is None:
+            stack = self._local.stack = []
+        return stack
+
+    def _is_background(self) -> bool:
+        return threading.current_thread() is not self._owner
+
+    @contextmanager
+    def attributed(self, stage: str) -> Iterator[None]:
+        """Name the current thread's stage for the calls and spans it records, without recording a span."""
+        previous = self._local.__dict__.get("stack")
+        self._local.stack = stage.split("/") if stage else []
+        try:
+            yield
+        finally:
+            self._local.stack = previous if previous is not None else []
 
     def now(self) -> float:
         return self._clock() - self._origin
@@ -35,7 +57,15 @@ class TimingRecorder:
             duration = self.now() - start
             self._stack.pop()
             self.records.append(
-                {"type": "span", "stage": path, "name": name, "kind": kind, "start_s": start, "duration_s": duration}
+                {
+                    "type": "span",
+                    "stage": path,
+                    "name": name,
+                    "kind": kind,
+                    "start_s": start,
+                    "duration_s": duration,
+                    "background": self._is_background(),
+                }
             )
 
     def record_call(
@@ -62,6 +92,7 @@ class TimingRecorder:
                 "tool_calls": tool_calls,
                 "error": error,
                 "truncated": truncated,
+                "background": self._is_background(),
             }
         )
 
@@ -157,23 +188,33 @@ def summarize(recorder: TimingRecorder) -> Dict[str, Any]:
                 entry["completion_tokens"] = (entry["completion_tokens"] or 0) + call["completion_tokens"]
 
     durations = sorted(c["duration_s"] for c in calls)
-    llm_s = sum(durations)
-    pacing_s = sum(s["duration_s"] for s in spans if s["kind"] == "pacing")
-    # LLM calls and pacing sleeps run inside the top-level spans, so they are taken out to leave local work.
+    calls_total_s = sum(durations)
+    # Background calls overlap the main thread, so only the main thread's own time is split: calls it made
+    # itself plus the spans where it waited for a background answer. Subtracting overlapping calls would be wrong.
+    foreground_spans = [s for s in spans if not s["background"]]
+    foreground_calls = [c for c in calls if not c["background"]]
+    waiting_s = sum(c["duration_s"] for c in foreground_calls) + sum(
+        s["duration_s"] for s in foreground_spans if s["kind"] == "waiting"
+    )
+    pacing_s = sum(s["duration_s"] for s in foreground_spans if s["kind"] == "pacing")
+    # Calls, waits and pacing sleeps run inside the top-level spans, so they are taken out to leave local work.
     # Nested spans (e.g. fk/approval) are already inside a top-level span and must not be added again.
-    top_level_s = sum(s["duration_s"] for s in spans if "/" not in s["stage"])
-    llm_in_spans_s = sum(c["duration_s"] for c in calls if c["stage"])
-    local_s = max(0.0, top_level_s - llm_in_spans_s - pacing_s)
+    top_level_s = sum(s["duration_s"] for s in foreground_spans if "/" not in s["stage"])
+    waiting_in_spans_s = sum(c["duration_s"] for c in foreground_calls if c["stage"]) + sum(
+        s["duration_s"] for s in foreground_spans if s["kind"] == "waiting"
+    )
+    local_s = max(0.0, top_level_s - waiting_in_spans_s - pacing_s)
     total_s = recorder.now()
-    other_s = max(0.0, total_s - llm_s - pacing_s - local_s)
+    other_s = max(0.0, total_s - waiting_s - pacing_s - local_s)
 
     return {
         "total_s": total_s,
         "by_stage": by_stage,
-        "llm_vs_local": {"llm_s": llm_s, "local_s": local_s, "pacing_s": pacing_s, "other_s": other_s},
+        "llm_vs_local": {"waiting_s": waiting_s, "local_s": local_s, "pacing_s": pacing_s, "other_s": other_s},
         "calls": {
             "count": len(calls),
-            "mean_s": llm_s / len(calls) if calls else 0.0,
+            "total_s": calls_total_s,
+            "mean_s": calls_total_s / len(calls) if calls else 0.0,
             "p50_s": _percentile(durations, 0.5),
             "p95_s": _percentile(durations, 0.95),
             "max_s": durations[-1] if durations else 0.0,
@@ -205,15 +246,15 @@ def format_summary(summary: Dict[str, Any]) -> str:
     share = lambda s: f"{100 * s / total:.0f}%" if total else "n/a"
 
     lines = [
-        f"Run time: {total:.1f}s  (LLM {split['llm_s']:.1f}s {share(split['llm_s'])}, "
+        f"Run time: {total:.1f}s  (waiting on model {split['waiting_s']:.1f}s {share(split['waiting_s'])}, "
         f"local {split['local_s']:.1f}s {share(split['local_s'])}, "
         f"pacing {split['pacing_s']:.1f}s {share(split['pacing_s'])}, "
         f"other {split['other_s']:.1f}s {share(split['other_s'])})",
-        f"LLM calls: {calls['count']}  mean {calls['mean_s']:.2f}s  p50 {calls['p50_s']:.2f}s  "
+        f"LLM calls: {calls['count']}  total {calls['total_s']:.1f}s (may exceed run time)  mean {calls['mean_s']:.2f}s  p50 {calls['p50_s']:.2f}s  "
         f"p95 {calls['p95_s']:.2f}s  max {calls['max_s']:.2f}s  "
         f"re-asks {calls['reasks']}  errors {calls['errors']}",
         f"Tokens: {_format_tokens(calls)}",
-        "Stages (inclusive of nested stages and the LLM time inside them):",
+        "Stages (inclusive of nested stages; LLM time is that of the calls the stage asked for and may overlap it):",
     ]
     for name, entry in sorted(summary["by_stage"].items(), key=lambda kv: kv[1]["total_s"], reverse=True):
         line = f"  {name:<20} {entry['count']:>5}x  {entry['total_s']:>8.1f}s  (LLM {entry['llm_s']:.1f}s)"

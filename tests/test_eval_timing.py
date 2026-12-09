@@ -88,3 +88,30 @@ def test_prompt_recorder_saves_first_attempts_of_fk_and_value(tmp_path):
     assert [(line["stage"], line["user"]) for line in lines] == [("fk", "דרור"), ("value", "v")]
     assert lines[0]["system"] == "sys"
     assert lines[0]["tool"] == {"name": "submit", "description": "S", "input_schema": {"type": "object"}}
+
+
+class _RecordingReviewer:
+    def review_renames(self, proposal):
+        return ("renames", proposal)
+
+    def review_value_mappings(self, proposal):
+        return ("mappings", proposal)
+
+    def review_upload(self, ready):
+        return ("upload", ready)
+
+    def answer(self, question):
+        return ("answer", question)
+
+
+def test_delayed_reviewer_sleeps_once_before_each_review_and_returns_the_inner_result():
+    from eval_pipeline import DelayedReviewer
+
+    log = []
+    reviewer = DelayedReviewer(_RecordingReviewer(), 3.0, sleep=lambda seconds: log.append(("sleep", seconds)))
+
+    assert reviewer.review_renames("p") == ("renames", "p")
+    assert reviewer.review_value_mappings("m") == ("mappings", "m")
+    assert reviewer.review_upload({"S": 1}) == ("upload", {"S": 1})
+    assert reviewer.answer("q") == ("answer", "q")
+    assert log == [("sleep", 3.0)] * 4
