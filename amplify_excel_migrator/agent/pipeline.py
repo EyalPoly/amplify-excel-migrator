@@ -2,9 +2,11 @@
 single-shot LLM resolvers, with a human approving every proposal. No agentic loop."""
 
 import sys
+from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple
+from functools import partial
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -17,6 +19,7 @@ from amplify_excel_migrator.agent.models import (
     ValueMappingProposal,
 )
 from amplify_excel_migrator.agent.timing import TimingRecorder
+from amplify_excel_migrator.agent.work_ahead import DEFAULT_WORK_AHEAD, WorkAhead
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.data.transformer import DataTransformer
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
@@ -134,6 +137,13 @@ def _matching_cells(df: Any, column: str, value: Any) -> List[Any]:
 
 
 @dataclass
+class _ValueTarget:
+    schema_field: Dict[str, Any]
+    workbook_column: str
+    resolver_field: Dict[str, Any]
+
+
+@dataclass
 class PipelineReport:
     uploaded: int = 0
     final_clean: bool = False
@@ -194,7 +204,10 @@ class PreparationPipeline:
         max_rounds: int = 5,
         max_failure_groups: int = 50,
         timing: Optional[TimingRecorder] = None,
+        work_ahead: int = DEFAULT_WORK_AHEAD,
     ):
+        if work_ahead < 0:
+            raise ValueError("work_ahead must not be negative")
         self.provider = provider
         self.orchestrator = orchestrator
         self.workbook = workbook
@@ -208,6 +221,9 @@ class PreparationPipeline:
         self.max_rounds = max_rounds
         self.max_failure_groups = max_failure_groups
         self.timing = timing
+        self.work_ahead = work_ahead
+        self._work_ahead: Optional[WorkAhead] = None
+        self._queued: Dict[Tuple[str, str, str, str], "Future[Any]"] = {}
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
@@ -220,6 +236,16 @@ class PreparationPipeline:
         self._needs_create = []
         self._needs_human = []
         self._needs_value = []
+        self._work_ahead = WorkAhead(self.work_ahead, self.timing) if self.work_ahead > 0 else None
+        try:
+            return self._run()
+        finally:
+            if self._work_ahead is not None:
+                self._work_ahead.close()
+            self._work_ahead = None
+            self._queued = {}
+
+    def _run(self) -> PipelineReport:
         with self._span("headers"):
             unresolved_headers = self._reconcile_headers()
         self._resolve_failures()
@@ -284,7 +310,13 @@ class PreparationPipeline:
                 if f["name"] in uncovered
             ]
             samples = {h: [v for v in df[h].dropna().unique().tolist()[:5]] for h in headers}
-            mappings = self.header_resolver.resolve(sheet_name, headers, candidate_fields, samples)
+            mappings = self.header_resolver.resolve(
+                sheet_name,
+                headers,
+                candidate_fields,
+                samples,
+                run_all=self._work_ahead.run_all if self._work_ahead else None,
+            )
             self.emit(
                 AgentEvent(
                     kind="header_resolution",
@@ -374,27 +406,74 @@ class PreparationPipeline:
             # total, so the top-level group goes first whatever order the failures came in.
             actionable.sort(key=lambda item: item[1]["kind"] == "parse" and "." in str(item[1]["column"]))
             progressed = False
-            for sheet_name, group in actionable:
-                if group["kind"] == "parse":
-                    with self._span("value"):
-                        progressed |= self._resolve_value(sheet_name, group, sheets, attempted_value)
-                elif group["kind"] == "fk_not_found":
-                    key = (sheet_name, group["column"], str(group["value"]))
-                    if key in attempted_fk:
-                        # An applied map removes the failure, so meeting the same key again means it was
-                        # rejected or left unresolved; asking again would only repeat the question.
-                        continue
-                    attempted_fk.add(key)
-                    with self._span("fk"):
-                        progressed |= self._resolve_fk(sheet_name, group, sheets)
-                elif (sheet_name, group["column"]) not in attempted_missing:
-                    # A fill that worked removes the failure, so meeting it again means the default was
-                    # rejected or no value was given; asking again would only repeat the question.
-                    attempted_missing.add((sheet_name, group["column"]))
-                    with self._span("missing_required"):
-                        progressed |= self._resolve_missing_required(sheet_name, group, sheets)
+            self._queue_ahead(actionable, sheets, attempted_fk, attempted_value)
+            try:
+                for sheet_name, group in actionable:
+                    if group["kind"] == "parse":
+                        with self._span("value"):
+                            progressed |= self._resolve_value(sheet_name, group, sheets, attempted_value)
+                    elif group["kind"] == "fk_not_found":
+                        key = (sheet_name, group["column"], str(group["value"]))
+                        if key in attempted_fk:
+                            # An applied map removes the failure, so meeting the same key again means it was
+                            # rejected or left unresolved; asking again would only repeat the question.
+                            continue
+                        attempted_fk.add(key)
+                        with self._span("fk"):
+                            progressed |= self._resolve_fk(sheet_name, group, sheets)
+                    elif (sheet_name, group["column"]) not in attempted_missing:
+                        # A fill that worked removes the failure, so meeting it again means the default was
+                        # rejected or no value was given; asking again would only repeat the question.
+                        attempted_missing.add((sheet_name, group["column"]))
+                        with self._span("missing_required"):
+                            progressed |= self._resolve_missing_required(sheet_name, group, sheets)
+            finally:
+                for future in self._queued.values():
+                    future.cancel()
+                self._queued = {}
             if not progressed:
                 return
+
+    def _queue_ahead(
+        self,
+        actionable: List[Tuple[str, Dict[str, Any]]],
+        sheets: Dict[str, Any],
+        attempted_fk: set,
+        attempted_value: set,
+    ) -> None:
+        """Queue the FK and value questions the round will ask, in the order it asks them."""
+        if self._work_ahead is None:
+            return
+        for sheet_name, group in actionable:
+            if group["kind"] == "fk_not_found":
+                tail = (sheet_name, group["column"], str(group["value"]))
+                key = ("fk", *tail)
+                if tail in attempted_fk or key in self._queued:
+                    continue
+                job = partial(
+                    self.fk_resolver.resolve, sheet_name, group["column"], group["value"], group["closest_existing"]
+                )
+                self._queued[key] = self._work_ahead.submit("fk", job)
+            elif group["kind"] == "parse":
+                target = self._value_target(sheet_name, group["column"], sheets[sheet_name])
+                if isinstance(target, str):
+                    continue
+                tail = (sheet_name, target.workbook_column, str(group["value"]))
+                key = ("value", *tail)
+                if tail in attempted_value or key in self._queued:
+                    continue
+                if not _matching_cells(sheets[sheet_name], target.workbook_column, group["value"]):
+                    continue
+                job = partial(
+                    self.value_resolver.resolve, sheet_name, target.resolver_field, group["value"], group["count"]
+                )
+                self._queued[key] = self._work_ahead.submit("value", job)
+
+    def _answer(self, key: Tuple[str, str, str, str], ask: Callable[[], Any]) -> Any:
+        future = self._queued.pop(key, None)
+        if future is None or self._work_ahead is None:
+            return ask()
+        return self._work_ahead.result(future)
 
     def _is_actionable(self, group: Dict[str, Any]) -> bool:
         if group["kind"] == "fk_not_found":
@@ -404,7 +483,10 @@ class PreparationPipeline:
         return group["kind"] == "missing_required" and self.missing_required_resolver is not None
 
     def _resolve_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
-        res = self.fk_resolver.resolve(sheet_name, group["column"], group["value"], group["closest_existing"])
+        res = self._answer(
+            ("fk", sheet_name, group["column"], str(group["value"])),
+            partial(self.fk_resolver.resolve, sheet_name, group["column"], group["value"], group["closest_existing"]),
+        )
         self.emit(
             AgentEvent(
                 kind="fk_resolution",
@@ -466,20 +548,33 @@ class PreparationPipeline:
         sub_field = next((f for f in self._fields_for(parent["type"]) if f["name"] == sub_name), None)
         return None if sub_field is None else {**sub_field, "in_groups": bool(parent.get("is_list"))}
 
-    def _resolve_value(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], attempted: set) -> bool:
-        column = group["column"]
+    def _value_target(self, sheet_name: str, column: str, df: Any) -> Union[_ValueTarget, str]:
+        """Where a failing value lives, or why it can't be resolved. One place for the question that is queued
+        ahead and the one that is answered, so they cannot disagree."""
         schema_field = self._value_schema_field(sheet_name, column)
         if schema_field is None:
-            self._record_needs_value(sheet_name, group, "no schema field matches this column")
-            return False
-        df = sheets[sheet_name]
+            return "no schema field matches this column"
         parent_name, _, sub_name = column.partition(".")
         workbook_column = (
             sub_field_workbook_column(df, parent_name, sub_name) if sub_name else workbook_column_for(df, column)
         )
         if workbook_column is None:
-            self._record_needs_value(sheet_name, group, "no workbook column holds this value")
+            return "no workbook column holds this value"
+        resolver_field = {**schema_field, "name": column, "in_groups": bool(schema_field.get("in_groups"))}
+        return _ValueTarget(schema_field, workbook_column, resolver_field)
+
+    def _resolve_value(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], attempted: set) -> bool:
+        column = group["column"]
+        df = sheets[sheet_name]
+        target = self._value_target(sheet_name, column, df)
+        if isinstance(target, str):
+            self._record_needs_value(sheet_name, group, target)
             return False
+        schema_field, workbook_column, resolver_field = (
+            target.schema_field,
+            target.workbook_column,
+            target.resolver_field,
+        )
         key = (sheet_name, workbook_column, str(group["value"]))
         if key in attempted:
             # An applied fix removes the failure, so meeting the key again means it was rejected, left blank,
@@ -491,8 +586,10 @@ class PreparationPipeline:
             self._record_needs_value(sheet_name, group, "value not found in column")
             return False
 
-        resolver_field = {**schema_field, "name": column, "in_groups": bool(schema_field.get("in_groups"))}
-        res = self.value_resolver.resolve(sheet_name, resolver_field, group["value"], group["count"])
+        res = self._answer(
+            ("value", *key),
+            partial(self.value_resolver.resolve, sheet_name, resolver_field, group["value"], group["count"]),
+        )
         self.emit(
             AgentEvent(
                 kind="value_resolution",

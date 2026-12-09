@@ -202,6 +202,9 @@ A foreign-key value that differs from one record only in capitals, spacing or in
 linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed (the conversational agent emits the same event).
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
+While you review a proposal, the model answers the next foreign-key and value questions in the background (`PreparationPipeline(work_ahead=N)`: the number of background requests; `0` asks each question only when it is reached, and the default is 1).
+You see the same proposals in the same order either way, and an error from the model server appears at the question it belongs to. More than 1 helps only if the server answers requests in parallel
+(`OLLAMA_NUM_PARALLEL` on Ollama); otherwise the extra requests queue. On the test GPU 4 parallel requests were only 1.24x faster than one, so the default stays 1.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 `--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.

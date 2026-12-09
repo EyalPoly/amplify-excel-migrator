@@ -12,7 +12,7 @@ class FakeHeaderResolver:
     def __init__(self, mappings):
         self._mappings = mappings
 
-    def resolve(self, sheet_name, unmatched, candidate_fields, samples):
+    def resolve(self, sheet_name, unmatched, candidate_fields, samples, run_all=None):
         return self._mappings
 
 
@@ -1047,7 +1047,7 @@ class RecordingHeaderResolver:
     def __init__(self, mappings):
         self._mappings, self.calls = mappings, []
 
-    def resolve(self, sheet_name, unmatched, candidate_fields, samples):
+    def resolve(self, sheet_name, unmatched, candidate_fields, samples, run_all=None):
         self.calls.append((list(unmatched), [f["name"] for f in candidate_fields]))
         return self._mappings
 

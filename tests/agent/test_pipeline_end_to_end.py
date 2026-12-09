@@ -54,7 +54,7 @@ class ScriptedFkResolver:
 
 
 class NoHeaderResolver:
-    def resolve(self, sheet_name, unmatched, candidate_fields, samples):
+    def resolve(self, sheet_name, unmatched, candidate_fields, samples, run_all=None):
         return []
 
 
