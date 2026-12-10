@@ -1,0 +1,42 @@
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from eval_pipeline import rows_by_outcome, score  # noqa: E402
+
+from amplify_excel_migrator.agent.pipeline import PipelineReport  # noqa: E402
+
+
+def test_rows_by_outcome_splits_waiting_from_no_route():
+    waiting = {"sheet": "Observation", "column": "mediaPlatfrom", "rows": 655, "reason": "no answer given"}
+    no_field = {"sheet": "Observation", "column": "x", "rows": 4, "reason": "no schema field matches this column"}
+    remaining = {"sheet": "Observation", "column": "y", "value": "v", "kind": "parse", "count": 2}
+    report = PipelineReport(
+        uploaded=3768, needs_value=[waiting, no_field], remaining_groups=[remaining], failing_rows=922
+    )
+
+    rows = rows_by_outcome(report)
+
+    assert rows["uploaded"] == 3768
+    assert rows["failing"] == 922
+    assert rows["waiting_on_human"] == {"groups": 1, "rows": 655, "items": [waiting]}
+    assert rows["no_route"] == {"groups": 2, "rows": 6, "items": [no_field, remaining]}
+
+
+def test_waiting_on_human_includes_unanswered_foreign_keys():
+    unanswered = {"sheet": "S", "column": "reporter", "value": "Ran", "rows": 12, "question": "Pick?"}
+    to_create = {"sheet": "S", "column": "reporter", "value": "New", "rows": 3, "question": None}
+
+    rows = rows_by_outcome(PipelineReport(needs_human=[unanswered], needs_create=[to_create]))
+
+    assert rows["waiting_on_human"]["groups"] == 2
+    assert rows["waiting_on_human"]["rows"] == 15
+    assert rows["no_route"] == {"groups": 0, "rows": 0, "items": []}
+
+
+def test_score_carries_the_rows_block():
+    result = score([{"kind": "report"}], PipelineReport(uploaded=5, failing_rows=1))
+
+    assert result["rows"]["uploaded"] == 5
+    assert result["rows"]["failing"] == 1

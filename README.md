@@ -209,6 +209,7 @@ Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_tr
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 `--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.
 `--work-ahead N` sets the number of background requests (default 1; with `--turn-delay` above 0 it is capped at 1) and `--review-delay S` makes the scripted reviewer wait S seconds before each prompt, standing in for a person reading it, so the effect of working ahead shows in the `Waits` line.
+The score's `rows` block counts rows by outcome: `uploaded`, `failing` (distinct rows of the last dry run), `waiting_on_human` (questions asked and left unanswered, with their text) and `no_route` (groups the pipeline never asked); the last two may overlap when a row fails for two reasons.
 `scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
 Ollama's `/v1` endpoint (override with `--model` and `--reasoning-effort`; `--reasoning-effort omit` leaves the parameter out for backends that reject it). The context size (`num_ctx`) must be baked

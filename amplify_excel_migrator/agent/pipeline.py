@@ -152,6 +152,7 @@ class PipelineReport:
     needs_value: List[Dict[str, Any]] = field(default_factory=list)
     unresolved_headers: List[Dict[str, Any]] = field(default_factory=list)
     remaining_groups: List[Dict[str, Any]] = field(default_factory=list)
+    failing_rows: int = 0
 
 
 def _rename_id(sheet: str, current: str, new: str) -> str:
@@ -168,6 +169,16 @@ def _without_rationale(change: Any) -> Dict[str, Any]:
 
 def _sample_rows(df: Any, limit: int = 3) -> List[Dict[str, Any]]:
     return [{k: v for k, v in row.items() if pd.notna(v)} for row in df.head(limit).to_dict("records")]
+
+
+def _fk_record(sheet_name: str, group: Dict[str, Any], question: Optional[str] = None) -> Dict[str, Any]:
+    return {
+        "sheet": sheet_name,
+        "column": group["column"],
+        "value": group["value"],
+        "rows": group["count"],
+        "question": question,
+    }
 
 
 def _missing_value_question(sheet_name: str, group: Dict[str, Any], schema_field: Dict[str, Any]) -> str:
@@ -282,6 +293,7 @@ class PreparationPipeline:
             needs_value=self._needs_value,
             unresolved_headers=unresolved_headers,
             remaining_groups=remaining_groups,
+            failing_rows=failed_total,
         )
         self.emit(AgentEvent(kind="report", payload=vars(report)))
         return report
@@ -499,19 +511,18 @@ class PreparationPipeline:
                 },
             )
         )
-        record = {"sheet": sheet_name, "column": group["column"], "value": group["value"]}
         if res is None:
-            self._needs_human.append(record)
+            self._needs_human.append(_fk_record(sheet_name, group))
             return False
         if res.action == "map":
             return self._apply_fk_map(sheet_name, group, res, sheets)
-        (self._needs_create if res.action == "create" else self._needs_human).append(record)
+        (self._needs_create if res.action == "create" else self._needs_human).append(_fk_record(sheet_name, group))
         return False
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
         if column is None:
-            self._needs_human.append({"sheet": sheet_name, "column": group["column"], "value": group["value"]})
+            self._needs_human.append(_fk_record(sheet_name, group))
             return False
         mapping = ValueMapping(
             id=_mapping_id(sheet_name, column, group["value"], res.to_value),
@@ -522,7 +533,7 @@ class PreparationPipeline:
             rationale="",
         )
         if not self._approve_mapping(mapping, f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}"):
-            self._needs_human.append({"sheet": sheet_name, "column": group["column"], "value": group["value"]})
+            self._needs_human.append(_fk_record(sheet_name, group))
             return False
         self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
         return True
@@ -639,7 +650,7 @@ class PreparationPipeline:
             )
         )
         if not answer:
-            self._record_needs_value(sheet_name, group, "no answer given")
+            self._record_needs_value(sheet_name, group, "no answer given", question)
             return False
         self._write_cells(sheet_name, workbook_column, cells, answer)
         return True
@@ -713,7 +724,7 @@ class PreparationPipeline:
             )
         )
         if not answer:
-            self._record_needs_value(sheet_name, group, "no answer given")
+            self._record_needs_value(sheet_name, group, "no answer given", question)
             return False
         self._fill_missing(sheet_name, group["column"], answer, sheets)
         return True
@@ -725,8 +736,16 @@ class PreparationPipeline:
         else:
             self.workbook.apply_value_mapping(sheet_name, column, None, value)
 
-    def _record_needs_value(self, sheet_name: str, group: Dict[str, Any], reason: str) -> None:
-        record = {"sheet": sheet_name, "column": group["column"], "rows": group["count"], "reason": reason}
+    def _record_needs_value(
+        self, sheet_name: str, group: Dict[str, Any], reason: str, question: Optional[str] = None
+    ) -> None:
+        record = {
+            "sheet": sheet_name,
+            "column": group["column"],
+            "rows": group["count"],
+            "reason": reason,
+            "question": question,
+        }
         # A group with no schema field is met again every round; one entry is enough for the report.
         if record not in self._needs_value:
             self._needs_value.append(record)

@@ -131,12 +131,30 @@ def stamp_event(event: AgentEvent, recorder: TimingRecorder) -> Dict[str, Any]:
     return {"kind": event.kind, "payload": event.payload, "ts": recorder.now()}
 
 
+def _bucket(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    rows = sum(item.get("rows", item.get("count", 0)) for item in items)
+    return {"groups": len(items), "rows": rows, "items": items}
+
+
+def rows_by_outcome(report: Any) -> Dict[str, Any]:
+    """Row sums per bucket may overlap when a row fails for two reasons; `failing` is the distinct total."""
+    unanswered = [v for v in report.needs_value if v["reason"] == "no answer given"]
+    no_route = [v for v in report.needs_value if v["reason"] != "no answer given"]
+    return {
+        "uploaded": report.uploaded,
+        "failing": report.failing_rows,
+        "waiting_on_human": _bucket([*report.needs_human, *report.needs_create, *unanswered]),
+        "no_route": _bucket([*no_route, *report.remaining_groups]),
+    }
+
+
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
     kinds = [e["kind"] for e in events]
     return {
         "finished": kinds[-1] == "report" if kinds else False,
         "uploaded": report.uploaded,
         "final_clean": report.final_clean,
+        "rows": rows_by_outcome(report),
         "counts": {
             "rename_batches": kinds.count("rename_proposal"),
             "value_mapping_batches": kinds.count("value_mapping_proposal"),

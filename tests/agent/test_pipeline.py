@@ -245,7 +245,7 @@ def _no_output_pipeline(orch, resolutions, events=None, values=("Drorr",)):
 
 
 _DROR = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
-_DRORR_NEEDS_HUMAN = [{"sheet": "Observation", "column": "reporter", "value": "Drorr"}]
+_DRORR_NEEDS_HUMAN = [{"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": None}]
 
 
 def test_fk_resolver_without_output_is_left_for_a_human():
@@ -258,6 +258,25 @@ def test_fk_resolver_without_output_is_left_for_a_human():
     assert pipe._needs_create == []
     assert approval.seen_value_mapping_proposals == []
     assert wb.sheets()["Observation"]["reporterId"].tolist() == ["Drorr"]
+
+
+def test_fk_records_carry_the_row_count():
+    failures = [_fk_failure("reporter", "Drorr", _DROR) for _ in range(3)]
+    orch = FakeOrchestrator([_plan("Observation", failures)])
+    pipe, _, _, _ = _no_output_pipeline(orch, [None], values=("Drorr",))
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_human == [{**_DRORR_NEEDS_HUMAN[0], "rows": 3, "question": None}]
+
+
+def test_create_verdict_record_carries_rows():
+    orch = FakeOrchestrator([_plan("Observation", [_fk_failure("reporter", "Drorr", _DROR)] * 2)])
+    pipe, _, _, _ = _no_output_pipeline(orch, [FkResolution("create", None)])
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_create == [{**_DRORR_NEEDS_HUMAN[0], "rows": 2, "question": None}]
 
 
 def test_fk_no_output_event_keeps_the_no_output_action():
@@ -298,7 +317,9 @@ def test_resolve_loop_records_create_and_stops():
 
     pipe._resolve_failures()
 
-    assert pipe._needs_create == [{"sheet": "Observation", "column": "reporter", "value": "New Person"}]
+    assert pipe._needs_create == [
+        {"sheet": "Observation", "column": "reporter", "value": "New Person", "rows": 1, "question": None}
+    ]
     assert fk.calls == 1  # stopped after the zero-progress round; no duplicate recording
 
 
@@ -581,7 +602,9 @@ def test_rejected_default_is_recorded_and_not_applied():
     pipe._resolve_failures()
 
     assert pd.isna(wb.sheets()["Observation"]["Count"].iloc[0])
-    assert pipe._needs_value == [{"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected"}]
+    assert pipe._needs_value == [
+        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected", "question": None}
+    ]
 
 
 def test_resolver_without_output_is_recorded():
@@ -593,7 +616,13 @@ def test_resolver_without_output_is_recorded():
     pipe._resolve_failures()
 
     assert pipe._needs_value == [
-        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "resolver produced no output"}
+        {
+            "sheet": "Observation",
+            "column": "count",
+            "rows": 1,
+            "reason": "resolver produced no output",
+            "question": None,
+        }
     ]
     assert approval.seen_questions == [] and approval.seen_value_mapping_proposals == []
 
@@ -608,7 +637,15 @@ def test_blank_human_answer_is_recorded_not_filled():
     pipe._resolve_failures()
 
     assert "group" not in wb.sheets()["Observation"].columns
-    assert pipe._needs_value == [{"sheet": "Observation", "column": "group", "rows": 1, "reason": "no answer given"}]
+    assert pipe._needs_value == [
+        {
+            "sheet": "Observation",
+            "column": "group",
+            "rows": 1,
+            "reason": "no answer given",
+            "question": approval.seen_questions[0],
+        }
+    ]
 
 
 def test_unknown_field_is_recorded_without_calling_the_resolver():
@@ -621,7 +658,13 @@ def test_unknown_field_is_recorded_without_calling_the_resolver():
 
     assert resolver.calls == []
     assert pipe._needs_value == [
-        {"sheet": "Observation", "column": "mystery", "rows": 1, "reason": "no schema field matches this column"}
+        {
+            "sheet": "Observation",
+            "column": "mystery",
+            "rows": 1,
+            "reason": "no schema field matches this column",
+            "question": None,
+        }
     ]
 
 
@@ -668,7 +711,9 @@ def test_missing_field_is_attempted_once_across_rounds():
 
     assert len(resolver.calls) == 1
     assert wb.sheets()["Observation"]["reporterId"].tolist() == ["x", "Dror Gilat"]
-    assert pipe._needs_value == [{"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected"}]
+    assert pipe._needs_value == [
+        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected", "question": None}
+    ]
 
 
 def test_missing_required_is_left_alone_without_a_resolver():
@@ -700,7 +745,13 @@ def test_run_reports_needs_value_and_keeps_the_group_in_remaining():
     report = pipe.run()
 
     assert report.needs_value == [
-        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "resolver produced no output"}
+        {
+            "sheet": "Observation",
+            "column": "count",
+            "rows": 1,
+            "reason": "resolver produced no output",
+            "question": None,
+        }
     ]
     assert [(g["column"], g["kind"]) for g in report.remaining_groups] == [("count", "missing_required")]
 
@@ -724,7 +775,9 @@ def test_rejected_fk_mapping_is_proposed_once_across_rounds():
     assert fk.calls == 1
     fk_proposals = [p for p in approval.seen_value_mapping_proposals if p.mappings[0].from_value == "Drorr"]
     assert len(fk_proposals) == 1
-    assert pipe._needs_human == [{"sheet": "Observation", "column": "reporter", "value": "Drorr"}]
+    assert pipe._needs_human == [
+        {"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": None}
+    ]
 
 
 def test_default_for_a_required_fk_is_replaced_by_a_question():
@@ -881,6 +934,35 @@ def test_no_resolver_output_asks_the_human():
     assert len(resolver.calls) == 1
 
 
+def test_unanswered_question_is_recorded_with_its_text():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow", "Shallow"]})})
+    approval = AnsweringHandler(answers=[""])
+    resolver = FakeValueResolver({"Shallow": _ask()})
+    failures = [_parse_failure(("depth", "Shallow")), _parse_failure(("depth", "Shallow"))]
+    pipe = _value_pipeline(wb, FakeOrchestrator([_plan("Observation", failures)]), approval, resolver)
+
+    pipe._resolve_failures()
+
+    (record,) = pipe._needs_value
+    assert record["reason"] == "no answer given"
+    assert record["rows"] == 2
+    assert record["question"] == approval.seen_questions[0]
+
+
+def test_record_without_a_question_says_so():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
+    pipe = _value_pipeline(
+        wb,
+        FakeOrchestrator([_plan("Observation", [_parse_failure(("nope", "Shallow"))])]),
+        AnsweringHandler(),
+        FakeValueResolver({}),
+    )
+
+    pipe._resolve_failures()
+
+    assert pipe._needs_value[0]["question"] is None
+
+
 def test_blank_answer_records_needs_value():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["Shallow"]})})
     approval = AnsweringHandler(answers=[""])
@@ -891,7 +973,15 @@ def test_blank_answer_records_needs_value():
 
     pipe._resolve_failures()
 
-    assert pipe._needs_value == [{"sheet": "Observation", "column": "depth", "rows": 1, "reason": "no answer given"}]
+    assert pipe._needs_value == [
+        {
+            "sheet": "Observation",
+            "column": "depth",
+            "rows": 1,
+            "reason": "no answer given",
+            "question": approval.seen_questions[0],
+        }
+    ]
     assert _column(wb, "Depth") == ["Shallow"]
 
 
@@ -1351,3 +1441,20 @@ def test_number_cell_with_a_unit_is_recorded_as_ask_human():
     (event,) = [e.payload for e in events if e.kind == "value_resolution"]
     assert event["action"] == "ask_human"
     assert len(approval.seen_questions) == 1
+
+
+def _failed_row(n):
+    fe = FieldError(column="depth", value="x", kind="parse", message="bad")
+    return RecordFailure(primary_field="code", primary_field_value=n, error="e", original_row={}, field_errors=[fe])
+
+
+def test_report_carries_the_distinct_failing_rows():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["u1"], "count": [1]})})
+    orch = FakeOrchestrator([_plan("Observation", [_failed_row(n) for n in range(3)])])
+    pipe = PreparationPipeline(
+        None, orch, wb, ApprovingValueHandler(), _schema_provider, lambda e: None, FakeHeaderResolver([]), None
+    )
+
+    report = pipe.run()
+
+    assert report.failing_rows == 3
