@@ -155,6 +155,17 @@ def enum_in_use(
     return in_use[:limit]
 
 
+DEFAULT_REVIEW_BATCH = 10
+
+
+@dataclass
+class _PendingMapping:
+    mapping: ValueMapping
+    summary: str
+    on_approved: Callable[[], bool]
+    on_rejected: Callable[[], bool]
+
+
 @dataclass
 class _ValueTarget:
     schema_field: Dict[str, Any]
@@ -248,9 +259,14 @@ class PreparationPipeline:
         max_failure_groups: int = 50,
         timing: Optional[TimingRecorder] = None,
         work_ahead: int = DEFAULT_WORK_AHEAD,
+        review_batch: int = DEFAULT_REVIEW_BATCH,
     ):
         if work_ahead < 0:
             raise ValueError("work_ahead must not be negative")
+        if review_batch < 1:
+            raise ValueError("review_batch must be at least 1")
+        self.review_batch = review_batch
+        self._pending: List[_PendingMapping] = []
         self.provider = provider
         self.orchestrator = orchestrator
         self.workbook = workbook
@@ -281,6 +297,7 @@ class PreparationPipeline:
         self._needs_human = []
         self._needs_value = []
         self._fk_picks = {}
+        self._pending = []
         self._work_ahead = WorkAhead(self.work_ahead, self.timing) if self.work_ahead > 0 else None
         try:
             return self._run()
@@ -471,9 +488,12 @@ class PreparationPipeline:
                         # A fill that worked removes the failure, so meeting it again means the default was
                         # rejected or no value was given; asking again would only repeat the question.
                         attempted_missing.add((sheet_name, group["column"]))
+                        progressed |= self._flush_mappings()
                         with self._span("missing_required"):
                             progressed |= self._resolve_missing_required(sheet_name, group, sheets)
+                progressed |= self._flush_mappings()
             finally:
+                self._pending = []
                 for future in self._queued.values():
                     future.cancel()
                 self._queued = {}
@@ -621,21 +641,64 @@ class PreparationPipeline:
             from_value=group["value"],
             to_value=res.to_value,
             rationale="",
+            rows=group["count"],
         )
-        if not self._approve_mapping(mapping, f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}"):
-            return self._pick_fk(sheet_name, group, sheets)
-        self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
-        return True
 
-    def _approve_mapping(self, mapping: ValueMapping, summary: str) -> bool:
+        def apply() -> bool:
+            self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
+            return True
+
+        return self._queue_mapping(
+            mapping,
+            f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}",
+            apply,
+            lambda: self._pick_fk(sheet_name, group, sheets),
+        )
+
+    def _queue_mapping(
+        self, mapping: ValueMapping, summary: str, on_approved: Callable[[], bool], on_rejected: Callable[[], bool]
+    ) -> bool:
+        """Hold a model-proposed mapping so the mappings of one column are reviewed together. Returns whether
+        flushing the held ones made progress; the mapping itself is acted on when its batch is flushed."""
+        progressed = False
+        if self._pending and (self._pending[0].mapping.sheet_name, self._pending[0].mapping.column) != (
+            mapping.sheet_name,
+            mapping.column,
+        ):
+            progressed = self._flush_mappings()
+        self._pending.append(_PendingMapping(mapping, summary, on_approved, on_rejected))
+        if len(self._pending) >= self.review_batch:
+            progressed |= self._flush_mappings()
+        return progressed
+
+    def _flush_mappings(self) -> bool:
+        pending, self._pending = self._pending, []
+        if not pending:
+            return False
+        first = pending[0].mapping
+        summary = (
+            pending[0].summary
+            if len(pending) == 1
+            else f"Replace {len(pending)} values in {first.sheet_name}.{first.column}"
+        )
+        result = self._review_mappings(summary, [p.mapping for p in pending])
+        progressed = False
+        for item in pending:
+            progressed |= item.on_approved() if result.is_approved(item.mapping.id) else item.on_rejected()
+        return progressed
+
+    def _review_mappings(self, summary: str, mappings: List[ValueMapping]) -> ApprovalResult:
         self.emit(
             AgentEvent(
-                kind="value_mapping_proposal", payload={"summary": summary, "mappings": [_without_rationale(mapping)]}
+                kind="value_mapping_proposal",
+                payload={"summary": summary, "mappings": [_without_rationale(m) for m in mappings]},
             )
         )
         with self._span("approval"):
-            result = self.approval.review_value_mappings(ValueMappingProposal(summary=summary, mappings=[mapping]))
-        return bool(result.is_approved(mapping.id))
+            result: ApprovalResult = self.approval.review_value_mappings(
+                ValueMappingProposal(summary=summary, mappings=mappings)
+            )
+        return result
 
     def _value_schema_field(self, sheet_name: str, column: str) -> Optional[Dict[str, Any]]:
         fields = self._fields_for(sheet_name)
@@ -714,14 +777,23 @@ class PreparationPipeline:
                 from_value=group["value"],
                 to_value=res.to_value,
                 rationale="",
+                rows=group["count"],
             )
             summary = (
                 f"Replace {group['value']!r} with {res.to_value!r} in {sheet_name}.{workbook_column} "
                 f"({group['count']} row(s))"
             )
-            if self._approve_mapping(mapping, summary):
+
+            def apply() -> bool:
                 self._write_cells(sheet_name, workbook_column, cells, res.to_value)
                 return True
+
+            return self._queue_mapping(
+                mapping,
+                summary,
+                apply,
+                lambda: self._ask_for_value(sheet_name, group, resolver_field, workbook_column, cells),
+            )
         return self._ask_for_value(sheet_name, group, resolver_field, workbook_column, cells)
 
     def _ask_for_value(
@@ -795,9 +867,10 @@ class PreparationPipeline:
             from_value=None,
             to_value=res.value,
             rationale="",
+            rows=group["count"],
         )
         summary = f"Fill {group['count']} empty {column!r} cell(s) in {sheet_name} with {res.value!r}"
-        if not self._approve_mapping(mapping, summary):
+        if not self._review_mappings(summary, [mapping]).is_approved(mapping.id):
             self._record_needs_value(sheet_name, group, "default rejected")
             return False
         self._fill_missing(sheet_name, group["column"], res.value, sheets)

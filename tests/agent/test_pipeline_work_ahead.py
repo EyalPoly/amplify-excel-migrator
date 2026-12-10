@@ -82,6 +82,7 @@ def _fk_pipeline(values, resolver, approval, work_ahead, events=None):
         FakeHeaderResolver([]),
         resolver,
         work_ahead=work_ahead,
+        review_batch=1,
     )
 
 
@@ -230,6 +231,25 @@ def test_same_cell_failing_twice_is_asked_once():
     assert resolver.calls[0][0]["name"] == "count"
     assert resolver.threads[0].startswith("work-ahead")
     assert wb.sheets()["Observation"]["Count"].tolist() == ["80"]
+
+
+@pytest.mark.parametrize("setting", [0, 1, 4])
+def test_batches_are_identical_for_any_work_ahead(setting):
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": [f"d{i}" for i in range(7)]})})
+    resolver = FakeValueResolver({f"d{i}": _fix(str(i)) for i in range(7)})
+    approval = AnsweringHandler()
+    failures = [_parse_failure(("depth", f"d{i}")) for i in range(7)]
+    pipe = _value_pipeline(wb, _failing_then_clean(*failures), approval, resolver, review_batch=3)
+    if setting:
+        pipe._work_ahead = WorkAhead(setting)
+    try:
+        pipe._resolve_failures()
+    finally:
+        if pipe._work_ahead:
+            pipe._work_ahead.close()
+
+    proposed = [[m.from_value for m in p.mappings] for p in approval.seen_value_mapping_proposals]
+    assert proposed == [["d0", "d1", "d2"], ["d3", "d4", "d5"], ["d6"]]
 
 
 def test_moot_value_answer_is_discarded():

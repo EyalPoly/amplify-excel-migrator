@@ -882,7 +882,7 @@ class FakeValueResolver:
         return self._by_value.get(bad_value)
 
 
-def _value_pipeline(wb, orch, approval, resolver, events=None, max_failure_groups=50):
+def _value_pipeline(wb, orch, approval, resolver, events=None, max_failure_groups=50, **settings):
     pipe = PreparationPipeline(
         None,
         orch,
@@ -894,6 +894,7 @@ def _value_pipeline(wb, orch, approval, resolver, events=None, max_failure_group
         None,
         value_resolver=resolver,
         max_failure_groups=max_failure_groups,
+        **settings,
     )
     pipe._needs_create, pipe._needs_human, pipe._needs_value = [], [], []
     return pipe
@@ -1354,7 +1355,7 @@ def test_reconcile_asks_the_schema_for_custom_type_sub_fields():
     assert unresolved == []
 
 
-def _timed_pipeline(wb, orch, recorder, header_resolver=None, fk_resolver=None, approval=None):
+def _timed_pipeline(wb, orch, recorder, header_resolver=None, fk_resolver=None, approval=None, **settings):
     return PreparationPipeline(
         None,
         orch,
@@ -1365,6 +1366,7 @@ def _timed_pipeline(wb, orch, recorder, header_resolver=None, fk_resolver=None, 
         header_resolver or FakeHeaderResolver([]),
         fk_resolver or FakeFkResolver([]),
         timing=recorder,
+        **settings,
     )
 
 
@@ -1413,7 +1415,7 @@ def test_resolver_stage_spans_wrap_fk_and_its_approval():
     ]
     recorder = TimingRecorder()
     fk = FakeFkResolver([FkResolution("map", "u1")])
-    _timed_pipeline(wb, UploadingOrchestrator(plans, 1), recorder, fk_resolver=fk).run()
+    _timed_pipeline(wb, UploadingOrchestrator(plans, 1), recorder, fk_resolver=fk, review_batch=1).run()
 
     stages = _span_stages(recorder)
     assert "fk" in stages
@@ -1854,3 +1856,158 @@ def test_picks_are_forgotten_between_runs():
     pipe.run()
 
     assert pipe._fk_picks.keys() != {("stale", frozenset())}
+
+
+def _depth_failures(count):
+    return [_parse_failure(("depth", f"d{i}")) for i in range(count)]
+
+
+def _depth_pipeline(count, approval=None, events=None, **settings):
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": [f"d{i}" for i in range(count)]})})
+    resolver = FakeValueResolver({f"d{i}": _fix(str(i)) for i in range(count)})
+    approval = approval or AnsweringHandler()
+    pipe = _value_pipeline(wb, _failing_then_clean(*_depth_failures(count)), approval, resolver, events, **settings)
+    return pipe, wb, approval
+
+
+def _proposed(approval):
+    return [[m.from_value for m in p.mappings] for p in approval.seen_value_mapping_proposals]
+
+
+def test_mappings_of_one_column_are_reviewed_together():
+    pipe, wb, approval = _depth_pipeline(12, review_batch=10)
+
+    pipe._resolve_failures()
+
+    assert _proposed(approval) == [[f"d{i}" for i in range(10)], ["d10", "d11"]]
+    assert [p.summary for p in approval.seen_value_mapping_proposals] == [
+        "Replace 10 values in Observation.Depth",
+        "Replace 2 values in Observation.Depth",
+    ]
+    assert _column(wb, "Depth") == [str(i) for i in range(12)]
+
+
+def test_a_batch_of_one_keeps_todays_summary():
+    pipe, _, approval = _depth_pipeline(11, review_batch=10)
+
+    pipe._resolve_failures()
+
+    assert _proposed(approval) == [[f"d{i}" for i in range(10)], ["d10"]]
+    assert (
+        approval.seen_value_mapping_proposals[-1].summary == "Replace 'd10' with '10' in Observation.Depth (1 row(s))"
+    )
+
+
+def test_review_batch_one_keeps_one_proposal_per_mapping_with_todays_summary():
+    pipe, _, approval = _depth_pipeline(3, review_batch=1)
+
+    pipe._resolve_failures()
+
+    assert _proposed(approval) == [["d0"], ["d1"], ["d2"]]
+    assert [p.summary for p in approval.seen_value_mapping_proposals] == [
+        f"Replace 'd{i}' with '{i}' in Observation.Depth (1 row(s))" for i in range(3)
+    ]
+
+
+def test_proposal_event_carries_every_mapping_of_the_batch():
+    events = []
+    pipe, _, _ = _depth_pipeline(3, events=events)
+
+    pipe._resolve_failures()
+
+    (proposal,) = [e.payload for e in events if e.kind == "value_mapping_proposal"]
+    assert [m["from_value"] for m in proposal["mappings"]] == ["d0", "d1", "d2"]
+    assert [m["rows"] for m in proposal["mappings"]] == [1, 1, 1]
+
+
+def test_rejected_mapping_in_a_batch_goes_to_the_human_and_the_rest_are_applied():
+    approval = AnsweringHandler(answers=["7"], approve=lambda mapping: mapping.from_value != "d1")
+    pipe, wb, approval = _depth_pipeline(3, approval)
+
+    pipe._resolve_failures()
+
+    assert _proposed(approval) == [["d0", "d1", "d2"]]
+    assert len(approval.seen_questions) == 1 and "'d1'" in approval.seen_questions[0]
+    assert _column(wb, "Depth") == ["0", "7", "2"]
+
+
+def test_a_batch_with_only_rejections_still_counts_as_progress_when_the_human_answers():
+    events = []
+    approval = AnsweringHandler(answers=["5"], approve=lambda mapping: False)
+    pipe, wb, _ = _depth_pipeline(1, approval, events)
+
+    pipe._resolve_failures()
+
+    assert _column(wb, "Depth") == ["5"]
+    assert len([e for e in events if e.kind == "dry_run"]) == 2
+
+
+def test_applied_batch_counts_as_progress_so_another_round_runs():
+    events = []
+    pipe, _, _ = _depth_pipeline(2, events=events)
+
+    pipe._resolve_failures()
+
+    assert len([e for e in events if e.kind == "dry_run"]) == 2
+
+
+def test_batch_is_flushed_when_the_column_changes():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["d0", "d1"], "Temperature": ["t0", "t1"]})})
+    resolver = FakeValueResolver({"d0": _fix("0"), "d1": _fix("1"), "t0": _fix("2")})
+    failures = [
+        _parse_failure(("depth", "d0")),
+        _parse_failure(("depth", "d1")),
+        _parse_failure(("temperature", "t0")),
+    ]
+    approval = AnsweringHandler()
+    pipe = _value_pipeline(wb, _failing_then_clean(*failures), approval, resolver)
+
+    pipe._resolve_failures()
+
+    assert [[(m.column, m.from_value) for m in p.mappings] for p in approval.seen_value_mapping_proposals] == [
+        [("Depth", "d0"), ("Depth", "d1")],
+        [("Temperature", "t0")],
+    ]
+
+
+def test_batch_is_flushed_before_a_missing_required_step():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": ["d0"], "code": ["a"]})})
+    approval = AnsweringHandler()
+    pipe = PreparationPipeline(
+        None,
+        _failing_then_clean(_parse_failure(("depth", "d0")), _missing_failure("count")),
+        wb,
+        approval,
+        _value_schema_provider,
+        lambda e: None,
+        None,
+        None,
+        missing_required_resolver=FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1)}),
+        value_resolver=FakeValueResolver({"d0": _fix("0")}),
+    )
+
+    pipe._resolve_failures()
+
+    assert _proposed(approval) == [["d0"], [None]]
+
+
+def test_foreign_key_mappings_of_one_column_are_reviewed_together():
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["Drorr", "Arikk"], "count": [1, 1]})})
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK), _fk_failure("reporter", "Arikk", DROR_AND_ARIK)]
+    approval = AnsweringHandler()
+    pipe, wb, _ = _pick_pipeline(
+        wb.sheets()["Observation"],
+        failures,
+        approval,
+        [FkResolution("map", "Dror Gilat"), FkResolution("map", "Arik")],
+    )
+
+    pipe._resolve_failures()
+
+    assert _proposed(approval) == [["Drorr", "Arikk"]]
+    assert _cell(wb) == ["Dror Gilat", "Arik"]
+
+
+def test_review_batch_below_one_is_rejected():
+    with pytest.raises(ValueError):
+        PreparationPipeline(None, None, None, None, None, lambda e: None, None, None, review_batch=0)

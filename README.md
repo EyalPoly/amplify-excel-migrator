@@ -201,6 +201,10 @@ of that column that map to one, with their row counts), so `FB` next to many `FB
 as the remaining value `FACEBOOK`; the answer must still be an allowed value, or the question goes to you. A column whose name
 matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
+The model's value and foreign-key mappings for one column are reviewed together, up to 10 per proposal
+(`review_batch`; `1` proposes each on its own), so you see a list to approve per column instead of one prompt per value.
+You approve or reject each mapping of the list; a rejected one goes on to the question you would have been asked
+otherwise, while the approved ones are applied. A required-field default is always proposed on its own.
 The model gives no explanation or confidence with a proposal, which keeps its answers short: you judge the old and new value.
 Each answer is capped at 600 output tokens (at least 4000 on `ClaudeProvider`, whose thinking counts against the cap). A cut-off
 answer is asked again once, from scratch, and each cut-off is logged as a warning. If your model needs more, such as a thinking model, pass `max_tokens` to the
@@ -217,7 +221,7 @@ You see the same proposals in the same order either way, and an error from the m
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 `--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.
-`--work-ahead N` sets the number of background requests (default 1; with `--turn-delay` above 0 it is capped at 1) and `--review-delay S` makes the scripted reviewer wait S seconds before each prompt, standing in for a person reading it, so the effect of working ahead shows in the `Waits` line.
+`--work-ahead N` sets the number of background requests (default 1; with `--turn-delay` above 0 it is capped at 1) and `--review-batch N` sets the most mappings of one column reviewed in a single proposal (default 10; `1` proposes each on its own) and `--review-delay S` makes the scripted reviewer wait S seconds before each prompt, standing in for a person reading it, so the effect of working ahead shows in the `Waits` line.
 The score's `rows` block counts rows by outcome: `uploaded`, `failing` (distinct rows of the last dry run), `waiting_on_human` (questions asked and left unanswered, with their text) and `no_route` (groups the pipeline never asked); the last two may overlap when a row fails for two reasons.
 `scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to

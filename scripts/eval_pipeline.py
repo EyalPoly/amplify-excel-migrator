@@ -20,7 +20,7 @@ import pandas as pd
 
 from amplify_excel_migrator.agent.llm.base import RETRY_REASON
 from amplify_excel_migrator.agent.models import AgentEvent
-from amplify_excel_migrator.agent.pipeline import PreparationPipeline
+from amplify_excel_migrator.agent.pipeline import DEFAULT_REVIEW_BATCH, PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
@@ -79,6 +79,13 @@ def _non_negative_int(text: str) -> int:
     value = int(text)
     if value < 0:
         raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
     return value
 
 
@@ -198,6 +205,12 @@ def build_parser() -> argparse.ArgumentParser:
         "Capped at 1 when --turn-delay is above 0.",
     )
     p.add_argument(
+        "--review-batch",
+        type=_positive_int,
+        default=DEFAULT_REVIEW_BATCH,
+        help="Most mappings of one column reviewed in a single proposal; 1 proposes each on its own.",
+    )
+    p.add_argument(
         "--review-delay",
         type=float,
         default=0.0,
@@ -304,6 +317,7 @@ def main() -> None:
         max_rounds=args.max_rounds,
         timing=recorder,
         work_ahead=effective_work_ahead(args.work_ahead, args.turn_delay),
+        review_batch=args.review_batch,
     )
 
     try:
