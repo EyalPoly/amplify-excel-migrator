@@ -236,6 +236,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FIELD=VALUE",
         help="Scripted human answer for a required field the pipeline asks about (repeatable), e.g. groupId=Sharks.",
     )
+    p.add_argument(
+        "--pick-first",
+        action="store_true",
+        help="Answer a foreign-key pick with its first choice (a person named in the cell comes first) instead of declining.",
+    )
     return p
 
 
@@ -307,7 +312,7 @@ def main() -> None:
 
     max_tokens = args.max_tokens or RESOLVER_MAX_TOKENS
     events: List[Dict[str, Any]] = []
-    reviewer: Any = DiscerningReviewer(field_enum_values, ground_truth, answers=answers)
+    reviewer: Any = DiscerningReviewer(field_enum_values, ground_truth, answers=answers, pick_first=args.pick_first)
     if args.review_delay > 0:
         reviewer = DelayedReviewer(reviewer, args.review_delay)
     pipeline = PreparationPipeline(

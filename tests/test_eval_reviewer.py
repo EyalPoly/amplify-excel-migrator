@@ -48,6 +48,26 @@ def test_reviewer_built_without_answers_declines():
     assert DiscerningReviewer({}, GroundTruth({})).answer("required field 'groupId'") == ""
 
 
+def test_pick_first_answers_a_question_with_choices_by_its_first_choice():
+    reviewer = DiscerningReviewer({}, GroundTruth({}), pick_first=True)
+
+    assert reviewer.answer("'Drorr' in 'reporter'", ["Dror Gilat", "Arik"]) == "Dror Gilat"
+
+
+def test_pick_first_declines_a_question_without_choices():
+    assert DiscerningReviewer({}, GroundTruth({}), pick_first=True).answer("required field 'groupId'") == ""
+
+
+def test_a_scripted_answer_wins_over_pick_first():
+    reviewer = DiscerningReviewer({}, GroundTruth({}), answers={"reporter": "Arik"}, pick_first=True)
+
+    assert reviewer.answer("'Drorr' in 'reporter'", ["Dror Gilat", "Arik"]) == "Arik"
+
+
+def test_without_pick_first_a_question_with_choices_is_declined():
+    assert DiscerningReviewer({}, GroundTruth({})).answer("'Drorr' in 'reporter'", ["Dror Gilat"]) == ""
+
+
 def test_parse_answers_splits_on_the_first_equals():
     assert parse_answers(["groupId=Sharks", " count = 1 ", "note=a=b"]) == {
         "groupId": "Sharks",

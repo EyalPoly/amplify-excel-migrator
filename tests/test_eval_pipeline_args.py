@@ -15,6 +15,11 @@ def test_defaults_use_the_qwen35_4b_text_model_with_thinking_off():
     assert args.reasoning_effort == "none"
 
 
+def test_pick_first_is_off_unless_asked_for():
+    assert build_parser().parse_args(["--excel", "x.xlsx"]).pick_first is False
+    assert build_parser().parse_args(["--excel", "x.xlsx", "--pick-first"]).pick_first is True
+
+
 def test_explicit_flags_override_the_defaults():
     args = build_parser().parse_args(["--excel", "x.xlsx", "--model", "qwen2.5-agent:7b", "--reasoning-effort", "high"])
 
