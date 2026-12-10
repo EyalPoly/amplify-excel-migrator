@@ -155,12 +155,16 @@ from amplify_excel_migrator.migration.models import FieldError, MigrationPlan, R
 class FakeOrchestrator:
     """Returns scripted plans in order; records execute() calls."""
 
-    def __init__(self, plans):
+    def __init__(self, plans, names=None):
         self._plans = list(plans)
+        self._names = names or {}
         self.executed = []
 
     def build_plan(self):
         return self._plans.pop(0) if len(self._plans) > 1 else self._plans[0]
+
+    def record_names(self, related_model):
+        return self._names.get(related_model, {})
 
     def execute(self, plan, selected_sheets=None):
         self.executed.append(selected_sheets)
@@ -185,6 +189,16 @@ class ApprovingValueHandler(ApprovingHandler):
     def review_value_mappings(self, proposal):
         self.seen_value_mapping_proposals.append(proposal)
         return ApprovalResult(approved_ids=[m.id for m in proposal.mappings], rejected_ids=[])
+
+    def answer(self, question, choices=None):
+        return ""
+
+
+def _pick_question(value, column="reporter", rows=1, sheet="Observation"):
+    return (
+        f"Sheet '{sheet}': '{value}' in '{column}' ({rows} row(s)) matches no record. "
+        "Pick the one it means, type a name, or leave blank to skip."
+    )
 
 
 def _fk_failure(column, value, candidates):
@@ -247,7 +261,9 @@ def _no_output_pipeline(orch, resolutions, events=None, values=("Drorr",)):
 
 
 _DROR = [{"name": "Dror Gilat", "id": "id-1", "score": 0.7}]
-_DRORR_NEEDS_HUMAN = [{"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": None}]
+_DRORR_NEEDS_HUMAN = [
+    {"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": _pick_question("Drorr")}
+]
 
 
 def test_fk_resolver_without_output_is_left_for_a_human():
@@ -269,7 +285,7 @@ def test_fk_records_carry_the_row_count():
 
     pipe._resolve_failures()
 
-    assert pipe._needs_human == [{**_DRORR_NEEDS_HUMAN[0], "rows": 3, "question": None}]
+    assert pipe._needs_human == [{**_DRORR_NEEDS_HUMAN[0], "rows": 3, "question": _pick_question("Drorr", rows=3)}]
 
 
 def test_create_verdict_record_carries_rows():
@@ -278,7 +294,7 @@ def test_create_verdict_record_carries_rows():
 
     pipe._resolve_failures()
 
-    assert pipe._needs_create == [{**_DRORR_NEEDS_HUMAN[0], "rows": 2, "question": None}]
+    assert pipe._needs_create == [{**_DRORR_NEEDS_HUMAN[0], "rows": 2, "question": _pick_question("Drorr", rows=2)}]
 
 
 def test_fk_no_output_event_keeps_the_no_output_action():
@@ -320,7 +336,13 @@ def test_resolve_loop_records_create_and_stops():
     pipe._resolve_failures()
 
     assert pipe._needs_create == [
-        {"sheet": "Observation", "column": "reporter", "value": "New Person", "rows": 1, "question": None}
+        {
+            "sheet": "Observation",
+            "column": "reporter",
+            "value": "New Person",
+            "rows": 1,
+            "question": _pick_question("New Person"),
+        }
     ]
     assert fk.calls == 1  # stopped after the zero-progress round; no duplicate recording
 
@@ -336,6 +358,9 @@ class UploadingOrchestrator:
 
     def build_plan(self):
         return self._plans.pop(0) if len(self._plans) > 1 else self._plans[0]
+
+    def record_names(self, related_model):
+        return {}
 
     def execute(self, plan, selected_sheets=None):
         self.executed_selected = selected_sheets
@@ -769,7 +794,7 @@ def test_rejected_fk_mapping_is_proposed_once_across_rounds():
             _plan("Observation", [_fk_failure("reporter", "Drorr", candidates)]),
         ]
     )
-    approval = AnsweringHandler(approve=lambda mapping: mapping.from_value is None)
+    approval = AnsweringHandler(answers=[""], approve=lambda mapping: mapping.from_value is None)
     resolver = FakeMissingRequiredResolver({"count": MissingRequiredResolution("default", 1)})
     fk = FakeFkResolver([FkResolution("map", "Dror Gilat")] * 2)
     pipe = _missing_pipeline(wb, orch, approval, resolver, fk_resolver=fk)
@@ -780,7 +805,7 @@ def test_rejected_fk_mapping_is_proposed_once_across_rounds():
     fk_proposals = [p for p in approval.seen_value_mapping_proposals if p.mappings[0].from_value == "Drorr"]
     assert len(fk_proposals) == 1
     assert pipe._needs_human == [
-        {"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": None}
+        {"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": _pick_question("Drorr")}
     ]
 
 
@@ -1382,7 +1407,10 @@ def test_rename_approval_is_nested_under_headers():
 
 def test_resolver_stage_spans_wrap_fk_and_its_approval():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["x"], "count": [1]})})
-    plans = [_plan("Observation", [_fk_failure("byUserId", "x", ["u1"])]), _clean_ready_plan()]
+    plans = [
+        _plan("Observation", [_fk_failure("byUserId", "x", [{"name": "u1", "id": "id-u1", "score": 0.7}])]),
+        _clean_ready_plan(),
+    ]
     recorder = TimingRecorder()
     fk = FakeFkResolver([FkResolution("map", "u1")])
     _timed_pipeline(wb, UploadingOrchestrator(plans, 1), recorder, fk_resolver=fk).run()
@@ -1399,7 +1427,7 @@ class RaisingFkResolver:
 
 def test_spans_unwound_when_resolver_raises():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"byUserId": ["x"], "count": [1]})})
-    plans = [_plan("Observation", [_fk_failure("byUserId", "x", ["u1"])])]
+    plans = [_plan("Observation", [_fk_failure("byUserId", "x", [{"name": "u1", "id": "id-u1", "score": 0.7}])])]
     recorder = TimingRecorder()
     pipe = _timed_pipeline(wb, FakeOrchestrator(plans), recorder, fk_resolver=RaisingFkResolver())
 
@@ -1539,3 +1567,290 @@ def test_report_carries_the_distinct_failing_rows():
     report = pipe.run()
 
     assert report.failing_rows == 3
+
+
+def _fk_schema_provider(model=None):
+    return {
+        "fields": [
+            _vf("reporterId", "ID", is_id=True, is_scalar=False, related_model="Reporter"),
+            _vf("photographerId", "ID", is_id=True, is_scalar=False, related_model="Photographer"),
+            _vf("count", "Int"),
+        ]
+    }
+
+
+DROR_AND_ARIK = [
+    {"name": "Dror Gilat", "id": "id-1", "score": 0.7},
+    {"name": "Arik", "id": "id-2", "score": 0.4},
+]
+ASK_HUMAN = FkResolution("ask_human", None)
+
+
+def _pick_pipeline(df, failures, approval, resolutions, names=None, work_ahead=0, events=None):
+    wb = WorkbookEditor({"Observation": df})
+    orch = FakeOrchestrator([_plan("Observation", failures), _plan("Observation", [])], names=names)
+    fk = FakeFkResolver(resolutions)
+    pipe = PreparationPipeline(
+        None,
+        orch,
+        wb,
+        approval,
+        _fk_schema_provider,
+        events.append if events is not None else (lambda e: None),
+        None,
+        fk,
+        work_ahead=work_ahead,
+    )
+    return pipe, wb, fk
+
+
+def _reporter_frame(*values, column="reporterId"):
+    return pd.DataFrame({column: list(values), "count": [1] * len(values)})
+
+
+def _cell(wb, column="reporterId"):
+    return wb.sheets()["Observation"][column].tolist()
+
+
+def test_unresolved_fk_is_put_to_the_human_with_choices():
+    approval = AnsweringHandler(answers=["Dror Gilat"])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert approval.seen_questions == [_pick_question("Drorr")]
+    assert approval.seen_choices == [["Dror Gilat", "Arik"]]
+    assert _cell(wb) == ["Dror Gilat"]
+    assert pipe._needs_human == []
+    assert approval.seen_value_mapping_proposals == []
+
+
+def test_create_verdict_still_asks_and_a_blank_pick_keeps_it_in_needs_create():
+    approval = AnsweringHandler(answers=[""])
+    failures = [_fk_failure("reporter", "New Person", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("New Person"), failures, approval, [FkResolution("create", None)])
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert pipe._needs_human == []
+    assert pipe._needs_create == [
+        {
+            "sheet": "Observation",
+            "column": "reporter",
+            "value": "New Person",
+            "rows": 1,
+            "question": _pick_question("New Person"),
+        }
+    ]
+    assert _cell(wb) == ["New Person"]
+
+
+def test_create_verdict_accepts_a_pick():
+    approval = AnsweringHandler(answers=["Arik"])
+    failures = [_fk_failure("reporter", "Ari", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Ari"), failures, approval, [FkResolution("create", None)])
+
+    pipe._resolve_failures()
+
+    assert _cell(wb) == ["Arik"]
+    assert pipe._needs_create == []
+
+
+def test_model_without_output_still_asks_the_human():
+    approval = AnsweringHandler(answers=["Arik"])
+    failures = [_fk_failure("reporter", "Ari", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Ari"), failures, approval, [None])
+
+    pipe._resolve_failures()
+
+    assert _cell(wb) == ["Arik"]
+
+
+def test_blank_pick_skips_without_a_second_question():
+    approval = AnsweringHandler(answers=[""])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert pipe._needs_human == [
+        {
+            "sheet": "Observation",
+            "column": "reporter",
+            "value": "Drorr",
+            "rows": 1,
+            "question": _pick_question("Drorr"),
+        }
+    ]
+    assert _cell(wb) == ["Drorr"]
+
+
+def test_rejected_model_mapping_falls_through_to_the_pick():
+    approval = AnsweringHandler(answers=["Arik"], approve=lambda mapping: False)
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [FkResolution("map", "Dror Gilat")])
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_value_mapping_proposals) == 1
+    assert approval.seen_questions == [_pick_question("Drorr")]
+    assert _cell(wb) == ["Arik"]
+
+
+PEOPLE_IN_CELL = [
+    {"name": "Ran Golan", "id": "id-a", "score": 1.0, "part": True},
+    {"name": "Naama Alon", "id": "id-b", "score": 1.0, "part": True},
+    {"name": "Dror Gilat", "id": "id-1", "score": 0.3},
+]
+
+
+def test_multi_person_cell_skips_the_model_and_asks_with_each_person():
+    cell = "Ran Golan , Naama Alon"
+    approval = AnsweringHandler(answers=["Naama Alon"])
+    events = []
+    failures = [_fk_failure("reporter", cell, PEOPLE_IN_CELL)]
+    pipe, wb, fk = _pick_pipeline(_reporter_frame(cell), failures, approval, [], events=events)
+
+    pipe._resolve_failures()
+
+    assert fk.calls == 0
+    assert approval.seen_choices == [["Ran Golan", "Naama Alon", "Dror Gilat"]]
+    assert _cell(wb) == ["Naama Alon"]
+    (payload,) = [e.payload for e in events if e.kind == "fk_resolution"]
+    assert payload["action"] == "ask_human"
+
+
+def test_people_in_a_cell_come_first_even_when_listed_after_similar_names():
+    cell = "Ran Golan , Naama Alon"
+    candidates = [PEOPLE_IN_CELL[2], *PEOPLE_IN_CELL[:2]]
+    approval = AnsweringHandler(answers=[""])
+    pipe, _, _ = _pick_pipeline(_reporter_frame(cell), [_fk_failure("reporter", cell, candidates)], approval, [])
+
+    pipe._resolve_failures()
+
+    assert approval.seen_choices == [["Ran Golan", "Naama Alon", "Dror Gilat"]]
+
+
+def test_same_value_in_two_columns_is_asked_once():
+    df = pd.DataFrame({"reporterId": ["Drorr"], "photographerId": ["Drorr"], "count": [1]})
+    approval = AnsweringHandler(answers=["Dror Gilat"])
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _fk_failure("photographer", "Drorr", DROR_AND_ARIK),
+    ]
+    pipe, wb, _ = _pick_pipeline(df, failures, approval, [ASK_HUMAN, ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert _cell(wb, "reporterId") == ["Dror Gilat"]
+    assert _cell(wb, "photographerId") == ["Dror Gilat"]
+
+
+def test_a_skipped_value_in_two_columns_is_not_asked_twice_and_stays_recorded_for_both():
+    df = pd.DataFrame({"reporterId": ["Drorr"], "photographerId": ["Drorr"], "count": [1]})
+    approval = AnsweringHandler(answers=[""])
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _fk_failure("photographer", "Drorr", DROR_AND_ARIK),
+    ]
+    pipe, _, _ = _pick_pipeline(df, failures, approval, [ASK_HUMAN, ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert [r["column"] for r in pipe._needs_human] == ["reporter", "photographer"]
+
+
+def test_same_value_with_different_candidates_is_asked_again():
+    df = pd.DataFrame({"reporterId": ["Drorr"], "photographerId": ["Drorr"], "count": [1]})
+    photographers = [{"name": "Dror Gilad", "id": "id-5", "score": 0.7}]
+    approval = AnsweringHandler(answers=["Dror Gilat", "Dror Gilad"])
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _fk_failure("photographer", "Drorr", photographers),
+    ]
+    pipe, wb, _ = _pick_pipeline(df, failures, approval, [ASK_HUMAN, ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik"], ["Dror Gilad"]]
+    assert _cell(wb, "reporterId") == ["Dror Gilat"]
+    assert _cell(wb, "photographerId") == ["Dror Gilad"]
+
+
+def test_typed_name_matching_a_record_apart_from_case_is_accepted():
+    names = {"Reporter": {"Dror Gilat": "id-1", "Naama Alon": "id-9"}}
+    approval = AnsweringHandler(answers=["naama   ALON"])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN], names=names)
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert _cell(wb) == ["Naama Alon"]
+
+
+def test_typed_name_matching_a_choice_apart_from_case_is_accepted():
+    approval = AnsweringHandler(answers=["arik"])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert _cell(wb) == ["Arik"]
+
+
+def test_typed_name_matching_nothing_is_asked_again_once_then_skipped():
+    approval = AnsweringHandler(answers=["Nobody", "Still nobody"])
+    events = []
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN], events=events)
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 2
+    assert "'reporter'" in approval.seen_questions[1]
+    assert "Nobody" in approval.seen_questions[1]
+    assert _cell(wb) == ["Drorr"]
+    assert [r["question"] for r in pipe._needs_human] == [approval.seen_questions[0]]
+    assert len([e for e in events if e.kind == "human_answer"]) == 2
+
+
+def test_second_attempt_can_fix_a_typed_name():
+    approval = AnsweringHandler(answers=["Nobody", "Arik"])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert _cell(wb) == ["Arik"]
+    assert pipe._needs_human == []
+
+
+def test_fk_without_a_workbook_column_is_recorded_without_asking():
+    df = pd.DataFrame({"other": ["x"], "count": [1]})
+    approval = AnsweringHandler(answers=[])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, _, _ = _pick_pipeline(df, failures, approval, [ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert approval.seen_questions == []
+    assert pipe._needs_human == [
+        {"sheet": "Observation", "column": "reporter", "value": "Drorr", "rows": 1, "question": None}
+    ]
+
+
+def test_picks_are_forgotten_between_runs():
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, _, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, AnsweringHandler(answers=[""]), [ASK_HUMAN])
+    pipe.header_resolver = FakeHeaderResolver([])
+    pipe._fk_picks = {("stale", frozenset()): ("Arik", "q")}
+
+    pipe.run()
+
+    assert pipe._fk_picks.keys() != {("stale", frozenset())}

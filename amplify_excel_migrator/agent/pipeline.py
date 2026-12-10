@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -18,10 +18,11 @@ from amplify_excel_migrator.agent.models import (
     ValueMapping,
     ValueMappingProposal,
 )
+from amplify_excel_migrator.agent.resolvers.fk import FkResolution
 from amplify_excel_migrator.agent.timing import TimingRecorder
 from amplify_excel_migrator.agent.work_ahead import DEFAULT_WORK_AHEAD, WorkAhead
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
-from amplify_excel_migrator.data.transformer import DataTransformer
+from amplify_excel_migrator.data.transformer import DataTransformer, normalize_name
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
 from amplify_excel_migrator.schema import FieldParser
 
@@ -190,6 +191,18 @@ def _sample_rows(df: Any, limit: int = 3) -> List[Dict[str, Any]]:
     return [{k: v for k, v in row.items() if pd.notna(v)} for row in df.head(limit).to_dict("records")]
 
 
+def _names_several_people(group: Dict[str, Any]) -> bool:
+    """A cell that lists people the sheet has records for is a choice only a person can make."""
+    return any(candidate.get("part") for candidate in group["closest_existing"])
+
+
+def _matching_name(answer: str, known: List[str]) -> Optional[str]:
+    if answer in known:
+        return answer
+    same_spelling = {name for name in known if normalize_name(name) == normalize_name(answer)}
+    return same_spelling.pop() if len(same_spelling) == 1 else None
+
+
 def _fk_record(sheet_name: str, group: Dict[str, Any], question: Optional[str] = None) -> Dict[str, Any]:
     return {
         "sheet": sheet_name,
@@ -257,6 +270,7 @@ class PreparationPipeline:
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
+        self._fk_picks: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], Tuple[Optional[str], str]] = {}
         self._field_parser = FieldParser()
 
     def _span(self, name: str) -> ContextManager[Any]:
@@ -266,6 +280,7 @@ class PreparationPipeline:
         self._needs_create = []
         self._needs_human = []
         self._needs_value = []
+        self._fk_picks = {}
         self._work_ahead = WorkAhead(self.work_ahead, self.timing) if self.work_ahead > 0 else None
         try:
             return self._run()
@@ -479,7 +494,7 @@ class PreparationPipeline:
             if group["kind"] == "fk_not_found":
                 tail = (sheet_name, group["column"], str(group["value"]))
                 key = ("fk", *tail)
-                if tail in attempted_fk or key in self._queued:
+                if tail in attempted_fk or key in self._queued or _names_several_people(group):
                     continue
                 job = partial(
                     self.fk_resolver.resolve, sheet_name, group["column"], group["value"], group["closest_existing"]
@@ -519,10 +534,15 @@ class PreparationPipeline:
         return group["kind"] == "missing_required" and self.missing_required_resolver is not None
 
     def _resolve_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
-        res = self._answer(
-            ("fk", sheet_name, group["column"], str(group["value"])),
-            partial(self.fk_resolver.resolve, sheet_name, group["column"], group["value"], group["closest_existing"]),
-        )
+        if _names_several_people(group):
+            res = FkResolution("ask_human", None)
+        else:
+            res = self._answer(
+                ("fk", sheet_name, group["column"], str(group["value"])),
+                partial(
+                    self.fk_resolver.resolve, sheet_name, group["column"], group["value"], group["closest_existing"]
+                ),
+            )
         self.emit(
             AgentEvent(
                 kind="fk_resolution",
@@ -535,19 +555,65 @@ class PreparationPipeline:
                 },
             )
         )
-        if res is None:
-            self._needs_human.append(_fk_record(sheet_name, group))
-            return False
-        if res.action == "map":
+        if res is not None and res.action == "map":
             return self._apply_fk_map(sheet_name, group, res, sheets)
-        (self._needs_create if res.action == "create" else self._needs_human).append(_fk_record(sheet_name, group))
-        return False
+        return self._pick_fk(sheet_name, group, sheets, create=res is not None and res.action == "create")
+
+    def _pick_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], create: bool = False) -> bool:
+        """Put an unresolved foreign key to the human as a pick among the candidate records."""
+        skipped = self._needs_create if create else self._needs_human
+        column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
+        if column is None:
+            skipped.append(_fk_record(sheet_name, group))
+            return False
+        candidates = group["closest_existing"]
+        key = (str(group["value"]), frozenset((c["name"], c["id"]) for c in candidates))
+        if key not in self._fk_picks:
+            self._fk_picks[key] = self._ask_fk_pick(sheet_name, group, sheets)
+        pick, question = self._fk_picks[key]
+        if pick is None:
+            skipped.append(_fk_record(sheet_name, group, question))
+            return False
+        self.workbook.apply_value_mapping(sheet_name, column, group["value"], pick)
+        return True
+
+    def _ask_fk_pick(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> Tuple[Optional[str], str]:
+        candidates = group["closest_existing"]
+        choices = list(
+            dict.fromkeys([c["name"] for c in candidates if c.get("part")] + [c["name"] for c in candidates])
+        )
+        question = (
+            f"Sheet '{sheet_name}': '{group['value']}' in '{group['column']}' ({group['count']} row(s)) "
+            "matches no record. Pick the one it means, type a name, or leave blank to skip."
+        )
+        known = self._known_names(sheet_name, group["column"], choices)
+        asked = question
+        for _ in range(2):
+            with self._span("approval"):
+                answer = self.approval.answer(asked, choices=choices).strip()
+            self.emit(
+                AgentEvent(
+                    kind="human_answer",
+                    payload={"sheet": sheet_name, "column": group["column"], "question": asked, "answer": answer},
+                )
+            )
+            if not answer:
+                break
+            name = _matching_name(answer, known)
+            if name is not None:
+                return name, question
+            asked = f"No record is named {answer!r}. {question}"
+        return None, question
+
+    def _known_names(self, sheet_name: str, column: str, choices: List[str]) -> List[str]:
+        schema_field = field_for_failure_column(column, self._fields_for(sheet_name))
+        related_model = DataTransformer._get_related_model(schema_field) if schema_field else None
+        return list(dict.fromkeys([*choices, *self.orchestrator.record_names(related_model)]))
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
         if column is None:
-            self._needs_human.append(_fk_record(sheet_name, group))
-            return False
+            return self._pick_fk(sheet_name, group, sheets)
         mapping = ValueMapping(
             id=_mapping_id(sheet_name, column, group["value"], res.to_value),
             sheet_name=sheet_name,
@@ -557,8 +623,7 @@ class PreparationPipeline:
             rationale="",
         )
         if not self._approve_mapping(mapping, f"Map {group['value']!r} → {res.to_value!r} in {sheet_name}.{column}"):
-            self._needs_human.append(_fk_record(sheet_name, group))
-            return False
+            return self._pick_fk(sheet_name, group, sheets)
         self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
         return True
 

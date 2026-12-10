@@ -189,7 +189,14 @@ value. The model also maps each distinct bad cell value (an enum value such as `
 `23-26°`, a malformed time or URL) to one the parser accepts, but only by re-expressing what the cell already
 says: it never produces a number or date the cell doesn't contain, and never clears a cell. A value with no
 valid reading is asked of you instead. A number cell with a unit or word in it is asked of you directly, without
-calling the model. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
+calling the model. A foreign-key value the model cannot settle (it asked a human, wanted to create the record, gave no
+answer, or you rejected its mapping) is put to you as a pick among the closest records; you can also type another record's
+name (matched ignoring case and spacing; a name that matches nothing is asked once more, then skipped) or leave it blank
+to skip. Your pick is applied without a second approval, and the same value with the same candidates in another column
+is not asked again. A cell that lists several people (`Ran Golan , Naama Alon`, split on `,` `+` `&` `;` `/`, line breaks
+and `and`) skips the model and offers each person it names first, because a field holds one person. A skipped value
+stays in `needs_human` (or `needs_create` when the model wanted to create it) with its row count and the question asked;
+creating missing records is not done. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
 of that column that map to one, with their row counts), so `FB` next to many `FB sharks group` and `FB PM` rows can be read
 as the remaining value `FACEBOOK`; the answer must still be an allowed value, or the question goes to you. A column whose name
 matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for

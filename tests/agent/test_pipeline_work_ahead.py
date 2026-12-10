@@ -17,7 +17,11 @@ from tests.agent.test_pipeline import (
     _failing_then_clean,
     _fix,
     _fk_failure,
+    ASK_HUMAN,
+    PEOPLE_IN_CELL,
     _parse_failure,
+    _pick_pipeline,
+    _reporter_frame,
     _plan,
     _schema_provider,
     _value_pipeline,
@@ -240,3 +244,23 @@ def test_moot_value_answer_is_discarded():
         pipe._work_ahead.close()
 
     assert wb.sheets()["Observation"]["Count"].tolist() == ["80"]
+
+
+@pytest.mark.parametrize("setting", [0, 1])
+def test_pick_is_the_same_for_any_work_ahead(setting):
+    people = "Ran Golan , Naama Alon"
+    values = ["a", people, "b"]
+    failures = [_fk_failure("reporter", v, PEOPLE_IN_CELL if v == people else _candidates(v)) for v in values]
+    approval = AnsweringHandler(answers=["A", "Naama Alon", "B"])
+    pipe, wb, fk = _pick_pipeline(
+        _reporter_frame(*values), failures, approval, [ASK_HUMAN, ASK_HUMAN], work_ahead=setting
+    )
+    pipe.header_resolver = FakeHeaderResolver([])
+
+    pipe.run()
+
+    assert fk.calls == 2
+    assert [q.split("'")[3] for q in approval.seen_questions] == values
+    assert approval.seen_choices == [["A"], ["Ran Golan", "Naama Alon", "Dror Gilat"], ["B"]]
+    assert wb.sheets()["Observation"]["reporterId"].tolist() == ["A", "Naama Alon", "B"]
+    assert _work_ahead_threads() == []
