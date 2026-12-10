@@ -589,8 +589,8 @@ class PreparationPipeline:
         """Put an unresolved foreign key to the human as a pick among the candidate records."""
         skipped = self._needs_create if create else self._needs_human
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
-        cells = _matching_cells(sheets[sheet_name], column, group["value"]) if column else []
-        if not cells:
+        cells = [] if column is None else _matching_cells(sheets[sheet_name], column, group["value"])
+        if column is None or not cells:
             skipped.append(_fk_record(sheet_name, group))
             return False
         candidates = group["closest_existing"]
@@ -639,8 +639,8 @@ class PreparationPipeline:
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
-        cells = _matching_cells(sheets[sheet_name], column, group["value"]) if column else []
-        if not cells:
+        cells = [] if column is None else _matching_cells(sheets[sheet_name], column, group["value"])
+        if column is None or not cells:
             return self._pick_fk(sheet_name, group, sheets)
         mapping = ValueMapping(
             id=_mapping_id(sheet_name, column, group["value"], res.to_value),
