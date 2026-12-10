@@ -32,6 +32,11 @@ class MigrationOrchestrator:
         self.amplify_client = amplify_client
         self.field_parser = field_parser
         self.batch_uploader = batch_uploader
+        self._record_names: Dict[str, Dict[str, str]] = {}
+
+    def record_names(self, related_model: str) -> Dict[str, str]:
+        """`{name: id}` of the related model as last looked up, empty when it never was."""
+        return dict(self._record_names.get(related_model, {}))
 
     def set_sheets(self, sheets: Dict[str, pd.DataFrame]) -> None:
         """Re-target the engine at in-memory frames (requires an InMemoryExcelReader)."""
@@ -140,6 +145,8 @@ class MigrationOrchestrator:
         if self.amplify_client:
             logger.info("🚀 Pre-fetching foreign key lookups...")
             fk_lookup_cache = self.amplify_client.build_foreign_key_lookups(df, parsed_model_structure)
+            for model, related in fk_lookup_cache.items():
+                self._record_names[model] = related.get("lookup", {})
 
         records, row_dict_by_primary, failed_rows = self.data_transformer.transform_rows_to_records(
             df,

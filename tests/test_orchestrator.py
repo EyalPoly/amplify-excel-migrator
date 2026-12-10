@@ -302,6 +302,31 @@ class TestTransformRowsToRecords:
         assert passed_model is parsed_model
 
 
+def _transform(orchestrator, mock_amplify_client, lookups):
+    orchestrator.data_transformer.to_camel_case = lambda s: s
+    orchestrator.amplify_client.get_primary_field_name = MagicMock(return_value=("name", False, "String"))
+    mock_amplify_client.build_foreign_key_lookups = MagicMock(return_value=lookups)
+    orchestrator.data_transformer.transform_rows_to_records = MagicMock(return_value=([], {}, []))
+    orchestrator._transform_rows_to_records(pd.DataFrame({"name": ["Test"]}), {"fields": []}, "TestSheet")
+
+
+def test_orchestrator_exposes_the_looked_up_record_names(orchestrator, mock_amplify_client):
+    assert orchestrator.record_names("Reporter") == {}
+
+    _transform(orchestrator, mock_amplify_client, {"Reporter": {"lookup": {"Ran Golan": "id-1"}}, "Site": {}})
+
+    assert orchestrator.record_names("Reporter") == {"Ran Golan": "id-1"}
+    assert orchestrator.record_names("Site") == {}
+    assert orchestrator.record_names("Unknown") == {}
+
+
+def test_record_names_are_refreshed_on_every_lookup(orchestrator, mock_amplify_client):
+    _transform(orchestrator, mock_amplify_client, {"Reporter": {"lookup": {"Ran Golan": "id-1"}}})
+    _transform(orchestrator, mock_amplify_client, {"Reporter": {"lookup": {"Naama Alon": "id-2"}}})
+
+    assert orchestrator.record_names("Reporter") == {"Naama Alon": "id-2"}
+
+
 def test_plan_lists_linked_fk_values_grouped_by_column_most_rows_first(
     mock_excel_reader, mock_amplify_client, mock_batch_uploader
 ):
