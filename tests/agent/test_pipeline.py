@@ -2068,6 +2068,23 @@ def test_pick_for_the_second_column_is_not_written_into_the_first():
     assert _cell(wb, "Photographer") == ["Dror Gilad"]
 
 
+def test_skipped_pick_reused_for_another_column_names_that_column_in_its_question():
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _fk_failure("photographer", "Drorr", DROR_AND_ARIK),
+    ]
+    approval = AnsweringHandler(answers=[""])
+    pipe, _, _ = _pick_pipeline(_capitalized_frame("Drorr", "Drorr"), failures, approval, [ASK_HUMAN, ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert len(approval.seen_questions) == 1
+    assert [(r["column"], r["question"]) for r in pipe._needs_human] == [
+        ("reporter", _pick_question("Drorr", column="reporter")),
+        ("photographer", _pick_question("Drorr", column="photographer")),
+    ]
+
+
 @pytest.mark.parametrize("raw", ["Drorr ", "‏Drorr", " Drorr‏ "])
 def test_pick_replaces_a_cell_the_transformer_reported_in_cleaned_form(raw):
     approval = AnsweringHandler(answers=["Arik"])

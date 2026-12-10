@@ -220,6 +220,13 @@ def _matching_name(answer: str, known: List[str]) -> Optional[str]:
     return same_spelling.pop() if len(same_spelling) == 1 else None
 
 
+def _pick_question(sheet_name: str, group: Dict[str, Any]) -> str:
+    return (
+        f"Sheet '{sheet_name}': '{group['value']}' in '{group['column']}' ({group['count']} row(s)) "
+        "matches no record. Pick the one it means, type a name, or leave blank to skip."
+    )
+
+
 def _fk_record(sheet_name: str, group: Dict[str, Any], question: Optional[str] = None) -> Dict[str, Any]:
     return {
         "sheet": sheet_name,
@@ -292,7 +299,7 @@ class PreparationPipeline:
         self._needs_create: List[Dict[str, Any]] = []
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
-        self._fk_picks: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], Tuple[Optional[str], str]] = {}
+        self._fk_picks: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], Optional[str]] = {}
         self._field_parser = FieldParser()
 
     def _span(self, name: str) -> ContextManager[Any]:
@@ -597,22 +604,19 @@ class PreparationPipeline:
         key = (str(group["value"]), frozenset((c["name"], c["id"]) for c in candidates))
         if key not in self._fk_picks:
             self._fk_picks[key] = self._ask_fk_pick(sheet_name, group, sheets)
-        pick, question = self._fk_picks[key]
+        pick = self._fk_picks[key]
         if pick is None:
-            skipped.append(_fk_record(sheet_name, group, question))
+            skipped.append(_fk_record(sheet_name, group, _pick_question(sheet_name, group)))
             return False
         self._write_cells(sheet_name, column, cells, pick)
         return True
 
-    def _ask_fk_pick(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    def _ask_fk_pick(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> Optional[str]:
         candidates = group["closest_existing"]
         choices = list(
             dict.fromkeys([c["name"] for c in candidates if c.get("part")] + [c["name"] for c in candidates])
         )
-        question = (
-            f"Sheet '{sheet_name}': '{group['value']}' in '{group['column']}' ({group['count']} row(s)) "
-            "matches no record. Pick the one it means, type a name, or leave blank to skip."
-        )
+        question = _pick_question(sheet_name, group)
         known = self._known_names(sheet_name, group["column"], choices)
         asked = question
         for _ in range(2):
@@ -628,9 +632,9 @@ class PreparationPipeline:
                 break
             name = _matching_name(answer, known)
             if name is not None:
-                return name, question
+                return name
             asked = f"No record is named {answer!r}. {question}"
-        return None, question
+        return None
 
     def _known_names(self, sheet_name: str, column: str, choices: List[str]) -> List[str]:
         schema_field = field_for_failure_column(column, self._fields_for(sheet_name))
