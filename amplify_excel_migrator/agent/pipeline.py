@@ -625,7 +625,13 @@ class PreparationPipeline:
             self.emit(
                 AgentEvent(
                     kind="human_answer",
-                    payload={"sheet": sheet_name, "column": group["column"], "question": asked, "answer": answer},
+                    payload={
+                        "sheet": sheet_name,
+                        "column": group["column"],
+                        "question": asked,
+                        "answer": answer,
+                        "choices": choices,
+                    },
                 )
             )
             if not answer:

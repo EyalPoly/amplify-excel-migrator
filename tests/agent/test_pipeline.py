@@ -2068,6 +2068,18 @@ def test_pick_for_the_second_column_is_not_written_into_the_first():
     assert _cell(wb, "Photographer") == ["Dror Gilad"]
 
 
+def test_the_pick_event_records_the_choices_offered():
+    events = []
+    approval = AnsweringHandler(answers=["Dror Gilat"])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, _, _ = _pick_pipeline(_reporter_frame("Drorr"), failures, approval, [ASK_HUMAN], events=events)
+
+    pipe._resolve_failures()
+
+    (answer,) = [e.payload for e in events if e.kind == "human_answer"]
+    assert answer["choices"] == ["Dror Gilat", "Arik"]
+
+
 def test_skipped_pick_reused_for_another_column_names_that_column_in_its_question():
     failures = [
         _fk_failure("reporter", "Drorr", DROR_AND_ARIK),

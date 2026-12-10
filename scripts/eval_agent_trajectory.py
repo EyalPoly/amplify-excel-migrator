@@ -117,10 +117,12 @@ class DiscerningReviewer:
         field_enum_values: Dict[str, Set[str]],
         ground_truth: GroundTruth,
         answers: Optional[Dict[str, str]] = None,
+        pick_first: bool = False,
     ):
         self.field_enum_values = field_enum_values
         self.ground_truth = ground_truth
         self.answers = answers or {}
+        self.pick_first = pick_first
         self.log: List[Dict[str, Any]] = []
 
     def review_renames(self, proposal: ColumnRenameProposal) -> ApprovalResult:
@@ -170,6 +172,8 @@ class DiscerningReviewer:
     def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         # Unscripted questions are declined ("") so they surface as unresolved rather than as a guess.
         value = next((v for field_name, v in self.answers.items() if f"'{field_name}'" in question), "")
+        if not value and self.pick_first and choices:
+            value = choices[0]
         entry: Dict[str, Any] = {"kind": "answer", "question": question, "answer": value}
         if choices is not None:
             entry["choices"] = choices
