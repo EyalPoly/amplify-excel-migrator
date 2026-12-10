@@ -97,3 +97,13 @@ def test_recording_handler_answers_and_records_questions():
 
     assert answer == "group-42"
     assert handler.seen_questions == ["What is a valid group id?"]
+
+
+def test_recording_handler_records_the_choices_it_was_offered():
+    handler = RecordingApprovalHandler(change_results=[], upload_selections=[], answers=["Dror Gilat", ""])
+
+    assert handler.answer("Pick one", choices=["Dror Gilat", "Arik"]) == "Dror Gilat"
+    handler.answer("Free text")
+
+    assert handler.seen_questions == ["Pick one", "Free text"]
+    assert handler.seen_choices == [["Dror Gilat", "Arik"], None]

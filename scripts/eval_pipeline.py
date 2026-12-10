@@ -70,9 +70,9 @@ class DelayedReviewer:
         self._sleep(self._delay)
         return self._inner.review_upload(ready)
 
-    def answer(self, question: str) -> str:
+    def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         self._sleep(self._delay)
-        return self._inner.answer(question)
+        return self._inner.answer(question, choices)
 
 
 def _non_negative_int(text: str) -> int:

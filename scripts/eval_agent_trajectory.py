@@ -167,10 +167,13 @@ class DiscerningReviewer:
             )
         return ApprovalResult(approved_ids=approved, rejected_ids=rejected)
 
-    def answer(self, question: str) -> str:
+    def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         # Unscripted questions are declined ("") so they surface as unresolved rather than as a guess.
         value = next((v for field_name, v in self.answers.items() if f"'{field_name}'" in question), "")
-        self.log.append({"kind": "answer", "question": question, "answer": value})
+        entry: Dict[str, Any] = {"kind": "answer", "question": question, "answer": value}
+        if choices is not None:
+            entry["choices"] = choices
+        self.log.append(entry)
         return value
 
     def _judge_change(self, column: str, value: Any):

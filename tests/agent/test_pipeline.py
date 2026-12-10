@@ -489,6 +489,7 @@ class AnsweringHandler:
         self._approve = approve
         self.seen_value_mapping_proposals = []
         self.seen_questions = []
+        self.seen_choices = []
 
     def review_value_mappings(self, proposal):
         self.seen_value_mapping_proposals.append(proposal)
@@ -497,7 +498,8 @@ class AnsweringHandler:
             rejected_ids=[m.id for m in proposal.mappings if not self._approve(m)],
         )
 
-    def answer(self, question):
+    def answer(self, question, choices=None):
+        self.seen_choices.append(choices)
         self.seen_questions.append(question)
         return self._answers.pop(0)
 
