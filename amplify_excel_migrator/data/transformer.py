@@ -41,6 +41,17 @@ def normalize_name(value: Any) -> str:
     return " ".join(str(FieldParser.clean_input(value)).split()).casefold()
 
 
+_NAME_SEPARATOR = re.compile(r"[,+&;/\r\n]|\s+and\s+", re.IGNORECASE)
+
+
+def split_names(value: Any) -> List[str]:
+    """The names a cell lists, in order and without repeats."""
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return []
+    parts = (part.strip() for part in _NAME_SEPARATOR.split(str(value)))
+    return list(dict.fromkeys(part for part in parts if part))
+
+
 class DataTransformer:
     def __init__(
         self,
@@ -292,9 +303,12 @@ class DataTransformer:
             if record_id:
                 return record_id
             else:
-                candidates = [
+                named = DataTransformer._people_named_in(value, fk_lookup_cache[related_model])
+                named_names = {person["name"] for person in named}
+                candidates = named + [
                     {"name": name, "id": lookup_dict[name], "score": round(score, 2)}
                     for name, score in closest(value, lookup_dict.keys())
+                    if name not in named_names
                 ]
                 raise FieldParseError(
                     f"'{column_name}': '{value}' does not exist",
@@ -305,6 +319,20 @@ class DataTransformer:
                 )
         else:
             raise ValueError(f"No pre-fetched data for '{column_name}'")
+
+    @staticmethod
+    def _people_named_in(value: Any, related: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The records a multi-person cell names, so a person can pick the one a single field should hold."""
+        parts = split_names(value)
+        if len(parts) < 2:
+            return []
+        lookup = related["lookup"]
+        people: Dict[str, Dict[str, Any]] = {}
+        for part in parts:
+            name = part if part in lookup else DataTransformer._differently_spelled_name(part, related)
+            if name is not None and name not in people:
+                people[name] = {"name": name, "id": lookup[name], "score": 1.0, "part": True}
+        return list(people.values())
 
     @staticmethod
     def _differently_spelled_name(value: Any, related: Dict[str, Any]) -> Optional[str]:

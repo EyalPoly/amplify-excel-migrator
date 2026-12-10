@@ -44,6 +44,17 @@ def test_negative_work_ahead_is_rejected_by_the_parser(capsys):
     assert "--work-ahead" in capsys.readouterr().err
 
 
+def test_review_batch_defaults_to_the_pipeline_default():
+    assert parse_args(["--excel", "x.xlsx"]).review_batch == 10
+
+
+def test_review_batch_below_one_is_rejected_by_the_parser(capsys):
+    with pytest.raises(SystemExit):
+        parse_args(["--excel", "x.xlsx", "--review-batch=0"])
+
+    assert "--review-batch: must be 1 or more" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("requested, delay, expected", [(4, 0, 4), (4, 0.5, 1), (0, 0.5, 0), (1, 0.5, 1)])
 def test_turn_delay_caps_work_ahead_at_one(requested, delay, expected):
     assert effective_work_ahead(requested, delay) == expected

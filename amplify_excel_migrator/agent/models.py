@@ -50,6 +50,7 @@ class ValueMapping:
     from_value: Any
     to_value: Any
     rationale: str
+    rows: int = 0
 
 
 @dataclass

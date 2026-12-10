@@ -66,7 +66,7 @@ class ApproveAllHandler:
     def review_value_mappings(self, proposal):
         return ApprovalResult(approved_ids=proposal.mapping_ids())
 
-    def answer(self, question):
+    def answer(self, question, choices=None):
         self.questions.append(question)
         return self._answers.pop(0)
 

@@ -27,8 +27,10 @@ class ApprovalHandler(Protocol):
         """Block until the human approves/rejects each value mapping; return the partition."""
         ...
 
-    def answer(self, question: str) -> str:
-        """Block until the human answers a free-form question; return the answer text."""
+    def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
+        """Block until the human answers a question; return the answer text.
+
+        With `choices`, return one of them, a typed value, or "" to skip."""
         ...
 
 
@@ -53,6 +55,7 @@ class RecordingApprovalHandler:
         self.seen_rename_proposals: List[ColumnRenameProposal] = []
         self.seen_value_mapping_proposals: List[ValueMappingProposal] = []
         self.seen_questions: List[str] = []
+        self.seen_choices: List[Optional[List[str]]] = []
 
     def review_changes(self, proposal: ChangeProposal) -> ApprovalResult:
         self.seen_proposals.append(proposal)
@@ -70,6 +73,7 @@ class RecordingApprovalHandler:
         self.seen_value_mapping_proposals.append(proposal)
         return self._value_mapping_results.pop(0)
 
-    def answer(self, question: str) -> str:
+    def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         self.seen_questions.append(question)
+        self.seen_choices.append(choices)
         return self._answers.pop(0)

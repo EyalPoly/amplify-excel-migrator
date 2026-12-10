@@ -6,7 +6,7 @@ import pytest
 from unittest.mock import MagicMock
 import pandas as pd
 from amplify_excel_migrator.data import transformer as transformer_module
-from amplify_excel_migrator.data.transformer import DataTransformer, FieldParseError
+from amplify_excel_migrator.data.transformer import DataTransformer, FieldParseError, split_names
 from amplify_excel_migrator.migration.models import FieldError
 from amplify_excel_migrator.schema import FieldParser
 
@@ -1610,6 +1610,73 @@ def test_fk_not_matched(names, cell):
         DataTransformer._resolve_foreign_key(FK_FIELD, cell, _fk_cache(*names), links)
     assert error.value.kind == "fk_not_found"
     assert links == []
+
+
+@pytest.mark.parametrize(
+    "cell, expected",
+    [
+        ("Ran Golan , Naama Alon", ["Ran Golan", "Naama Alon"]),
+        ("Andrey Aronov+Alex IFeerdive", ["Andrey Aronov", "Alex IFeerdive"]),
+        ("A & B; C / D", ["A", "B", "C", "D"]),
+        ("A\nB\r\nC", ["A", "B", "C"]),
+        ("A and B", ["A", "B"]),
+        ("A AND B", ["A", "B"]),
+        ("Sandy Anderson", ["Sandy Anderson"]),
+        ("A,A", ["A"]),
+        ("A, ,B,", ["A", "B"]),
+        ("Solo", ["Solo"]),
+        ("", []),
+        (None, []),
+        (float("nan"), []),
+        (12, ["12"]),
+    ],
+)
+def test_split_names(cell, expected):
+    assert split_names(cell) == expected
+
+
+def _people(*names):
+    return {"Photographer": {"lookup": {name: f"id-{name}" for name in names}}}
+
+
+def _candidates(cell, *names):
+    with pytest.raises(FieldParseError) as error:
+        DataTransformer._resolve_foreign_key(FK_FIELD, cell, _people(*names))
+    return error.value.closest_existing
+
+
+def test_each_matching_person_in_a_cell_is_a_candidate():
+    candidates = _candidates("Ran Golan , Naama Alon", "Naama Alon", "Ran Golan", "Dana Levi")
+
+    assert candidates[:2] == [
+        {"name": "Ran Golan", "id": "id-Ran Golan", "score": 1.0, "part": True},
+        {"name": "Naama Alon", "id": "id-Naama Alon", "score": 1.0, "part": True},
+    ]
+
+
+def test_part_matching_ignores_case_and_spacing():
+    candidates = _candidates("ran   golan + Someone Else", "Ran Golan")
+
+    assert candidates[0] == {"name": "Ran Golan", "id": "id-Ran Golan", "score": 1.0, "part": True}
+
+
+def test_a_person_is_listed_once_even_when_it_is_also_a_similar_name_or_named_twice():
+    candidates = _candidates("Ran Golan, ran golan", "Ran Golan", "Ran Golen")
+
+    assert [c["name"] for c in candidates].count("Ran Golan") == 1
+    assert "part" not in next(c for c in candidates if c["name"] == "Ran Golen")
+
+
+def test_cell_with_separator_but_no_matching_part_has_no_part_candidates():
+    candidates = _candidates("Dr. Smith, Jr", "Dror Gilat", "Dr Smith")
+
+    assert not any("part" in c for c in candidates)
+
+
+def test_single_name_cell_has_no_part_candidates():
+    candidates = _candidates("Ran Golen", "Ran Golan")
+
+    assert candidates and not any("part" in c for c in candidates)
 
 
 def test_record_names_are_normalized_once_per_lookup(monkeypatch):

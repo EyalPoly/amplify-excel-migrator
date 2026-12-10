@@ -17,7 +17,11 @@ from tests.agent.test_pipeline import (
     _failing_then_clean,
     _fix,
     _fk_failure,
+    ASK_HUMAN,
+    PEOPLE_IN_CELL,
     _parse_failure,
+    _pick_pipeline,
+    _reporter_frame,
     _plan,
     _schema_provider,
     _value_pipeline,
@@ -78,6 +82,7 @@ def _fk_pipeline(values, resolver, approval, work_ahead, events=None):
         FakeHeaderResolver([]),
         resolver,
         work_ahead=work_ahead,
+        review_batch=1,
     )
 
 
@@ -201,9 +206,9 @@ def test_no_questions():
 
 
 class ThreadNamingValueResolver(FakeValueResolver):
-    def resolve(self, sheet_name, field, bad_value, rows):
+    def resolve(self, sheet_name, field, bad_value, rows, in_use=None):
         self.threads = getattr(self, "threads", []) + [threading.current_thread().name]
-        return super().resolve(sheet_name, field, bad_value, rows)
+        return super().resolve(sheet_name, field, bad_value, rows, in_use)
 
 
 def _value_pipeline_with_pool(wb, orch, resolver, approval):
@@ -228,6 +233,25 @@ def test_same_cell_failing_twice_is_asked_once():
     assert wb.sheets()["Observation"]["Count"].tolist() == ["80"]
 
 
+@pytest.mark.parametrize("setting", [0, 1, 4])
+def test_batches_are_identical_for_any_work_ahead(setting):
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"Depth": [f"d{i}" for i in range(7)]})})
+    resolver = FakeValueResolver({f"d{i}": _fix(str(i)) for i in range(7)})
+    approval = AnsweringHandler()
+    failures = [_parse_failure(("depth", f"d{i}")) for i in range(7)]
+    pipe = _value_pipeline(wb, _failing_then_clean(*failures), approval, resolver, review_batch=3)
+    if setting:
+        pipe._work_ahead = WorkAhead(setting)
+    try:
+        pipe._resolve_failures()
+    finally:
+        if pipe._work_ahead:
+            pipe._work_ahead.close()
+
+    proposed = [[m.from_value for m in p.mappings] for p in approval.seen_value_mapping_proposals]
+    assert proposed == [["d0", "d1", "d2"], ["d3", "d4", "d5"], ["d6"]]
+
+
 def test_moot_value_answer_is_discarded():
     wb = WorkbookEditor({"Observation": pd.DataFrame({"Count": ["80+"], "individualGroups.count": ["80+"]})})
     resolver = ThreadNamingValueResolver({"80+": _fix("80")})
@@ -240,3 +264,23 @@ def test_moot_value_answer_is_discarded():
         pipe._work_ahead.close()
 
     assert wb.sheets()["Observation"]["Count"].tolist() == ["80"]
+
+
+@pytest.mark.parametrize("setting", [0, 1])
+def test_pick_is_the_same_for_any_work_ahead(setting):
+    people = "Ran Golan , Naama Alon"
+    values = ["a", people, "b"]
+    failures = [_fk_failure("reporter", v, PEOPLE_IN_CELL if v == people else _candidates(v)) for v in values]
+    approval = AnsweringHandler(answers=["A", "Naama Alon", "B"])
+    pipe, wb, fk = _pick_pipeline(
+        _reporter_frame(*values), failures, approval, [ASK_HUMAN, ASK_HUMAN], work_ahead=setting
+    )
+    pipe.header_resolver = FakeHeaderResolver([])
+
+    pipe.run()
+
+    assert fk.calls == 2
+    assert [q.split("'")[3] for q in approval.seen_questions] == values
+    assert approval.seen_choices == [["A"], ["Ran Golan", "Naama Alon", "Dror Gilat"], ["B"]]
+    assert wb.sheets()["Observation"]["reporterId"].tolist() == ["A", "Naama Alon", "B"]
+    assert _work_ahead_threads() == []

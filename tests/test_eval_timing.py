@@ -100,8 +100,16 @@ class _RecordingReviewer:
     def review_upload(self, ready):
         return ("upload", ready)
 
-    def answer(self, question):
-        return ("answer", question)
+    def answer(self, question, choices=None):
+        return ("answer", question) if choices is None else ("answer", question, choices)
+
+
+def test_delayed_reviewer_passes_choices_through():
+    from eval_pipeline import DelayedReviewer
+
+    reviewer = DelayedReviewer(_RecordingReviewer(), 0.0, sleep=lambda seconds: None)
+
+    assert reviewer.answer("q", choices=["A", "B"]) == ("answer", "q", ["A", "B"])
 
 
 def test_delayed_reviewer_sleeps_once_before_each_review_and_returns_the_inner_result():

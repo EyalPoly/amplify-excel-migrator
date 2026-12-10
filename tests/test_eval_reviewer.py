@@ -25,6 +25,14 @@ def test_answer_returns_the_scripted_value_for_the_field_the_question_names():
     assert reviewer.log == [{"kind": "answer", "question": question, "answer": "Sharks"}]
 
 
+def test_scripted_answer_is_found_when_choices_are_given():
+    reviewer = _reviewer({"reporter": "Dror Gilat"})
+    question = "Sheet 'Observation': 'Drorr' in 'reporter' (2 row(s)) matches no record."
+
+    assert reviewer.answer(question, choices=["A", "B"]) == "Dror Gilat"
+    assert reviewer.log == [{"kind": "answer", "question": question, "answer": "Dror Gilat", "choices": ["A", "B"]}]
+
+
 def test_answer_declines_a_question_it_has_no_value_for():
     reviewer = _reviewer({"groupId": "Sharks"})
     assert reviewer.answer("required field 'count' is empty") == ""

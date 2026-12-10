@@ -14,13 +14,13 @@ import json
 import logging
 import time
 from getpass import getpass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
 from amplify_excel_migrator.agent.llm.base import RETRY_REASON
 from amplify_excel_migrator.agent.models import AgentEvent
-from amplify_excel_migrator.agent.pipeline import PreparationPipeline
+from amplify_excel_migrator.agent.pipeline import DEFAULT_REVIEW_BATCH, PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
@@ -70,15 +70,22 @@ class DelayedReviewer:
         self._sleep(self._delay)
         return self._inner.review_upload(ready)
 
-    def answer(self, question: str) -> str:
+    def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         self._sleep(self._delay)
-        return self._inner.answer(question)
+        return self._inner.answer(question, choices)
 
 
 def _non_negative_int(text: str) -> int:
     value = int(text)
     if value < 0:
         raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
     return value
 
 
@@ -131,12 +138,37 @@ def stamp_event(event: AgentEvent, recorder: TimingRecorder) -> Dict[str, Any]:
     return {"kind": event.kind, "payload": event.payload, "ts": recorder.now()}
 
 
+def _bucket(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    rows = sum(item.get("rows", item.get("count", 0)) for item in items)
+    return {"groups": len(items), "rows": rows, "items": items}
+
+
+def rows_by_outcome(report: Any) -> Dict[str, Any]:
+    """Row sums per bucket may overlap when a row fails for two reasons; `failing` is the distinct total."""
+    unanswered = [v for v in report.needs_value if v["reason"] == "no answer given"]
+    no_route = [v for v in report.needs_value if v["reason"] != "no answer given"]
+    # A group the pipeline recorded is also still failing, so it would otherwise be counted again as a remaining one.
+    recorded = {_group_key(g) for g in [*report.needs_human, *report.needs_create, *report.needs_value]}
+    never_asked = [g for g in report.remaining_groups if _group_key(g) not in recorded]
+    return {
+        "uploaded": report.uploaded,
+        "failing": report.failing_rows,
+        "waiting_on_human": _bucket([*report.needs_human, *report.needs_create, *unanswered]),
+        "no_route": _bucket([*no_route, *never_asked]),
+    }
+
+
+def _group_key(item: Dict[str, Any]) -> Tuple[Any, Any, str]:
+    return item["sheet"], item["column"], str(item.get("value"))
+
+
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
     kinds = [e["kind"] for e in events]
     return {
         "finished": kinds[-1] == "report" if kinds else False,
         "uploaded": report.uploaded,
         "final_clean": report.final_clean,
+        "rows": rows_by_outcome(report),
         "counts": {
             "rename_batches": kinds.count("rename_proposal"),
             "value_mapping_batches": kinds.count("value_mapping_proposal"),
@@ -178,6 +210,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_WORK_AHEAD,
         help="Background model requests while a proposal is reviewed; 0 asks each question when reached. "
         "Capped at 1 when --turn-delay is above 0.",
+    )
+    p.add_argument(
+        "--review-batch",
+        type=_positive_int,
+        default=DEFAULT_REVIEW_BATCH,
+        help="Most mappings of one column reviewed in a single proposal; 1 proposes each on its own.",
     )
     p.add_argument(
         "--review-delay",
@@ -286,6 +324,7 @@ def main() -> None:
         max_rounds=args.max_rounds,
         timing=recorder,
         work_ahead=effective_work_ahead(args.work_ahead, args.turn_delay),
+        review_batch=args.review_batch,
     )
 
     try:
