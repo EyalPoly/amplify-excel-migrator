@@ -14,7 +14,7 @@ import json
 import logging
 import time
 from getpass import getpass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -147,12 +147,19 @@ def rows_by_outcome(report: Any) -> Dict[str, Any]:
     """Row sums per bucket may overlap when a row fails for two reasons; `failing` is the distinct total."""
     unanswered = [v for v in report.needs_value if v["reason"] == "no answer given"]
     no_route = [v for v in report.needs_value if v["reason"] != "no answer given"]
+    # A group the pipeline recorded is also still failing, so it would otherwise be counted again as a remaining one.
+    recorded = {_group_key(g) for g in [*report.needs_human, *report.needs_create, *report.needs_value]}
+    never_asked = [g for g in report.remaining_groups if _group_key(g) not in recorded]
     return {
         "uploaded": report.uploaded,
         "failing": report.failing_rows,
         "waiting_on_human": _bucket([*report.needs_human, *report.needs_create, *unanswered]),
-        "no_route": _bucket([*no_route, *report.remaining_groups]),
+        "no_route": _bucket([*no_route, *never_asked]),
     }
+
+
+def _group_key(item: Dict[str, Any]) -> Tuple[Any, Any, str]:
+    return item["sheet"], item["column"], str(item.get("value"))
 
 
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:

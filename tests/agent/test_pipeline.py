@@ -632,7 +632,14 @@ def test_rejected_default_is_recorded_and_not_applied():
 
     assert pd.isna(wb.sheets()["Observation"]["Count"].iloc[0])
     assert pipe._needs_value == [
-        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected", "question": None}
+        {
+            "sheet": "Observation",
+            "column": "count",
+            "value": None,
+            "rows": 1,
+            "reason": "default rejected",
+            "question": None,
+        }
     ]
 
 
@@ -648,6 +655,7 @@ def test_resolver_without_output_is_recorded():
         {
             "sheet": "Observation",
             "column": "count",
+            "value": None,
             "rows": 1,
             "reason": "resolver produced no output",
             "question": None,
@@ -670,6 +678,7 @@ def test_blank_human_answer_is_recorded_not_filled():
         {
             "sheet": "Observation",
             "column": "group",
+            "value": None,
             "rows": 1,
             "reason": "no answer given",
             "question": approval.seen_questions[0],
@@ -741,7 +750,14 @@ def test_missing_field_is_attempted_once_across_rounds():
     assert len(resolver.calls) == 1
     assert wb.sheets()["Observation"]["reporterId"].tolist() == ["x", "Dror Gilat"]
     assert pipe._needs_value == [
-        {"sheet": "Observation", "column": "count", "rows": 1, "reason": "default rejected", "question": None}
+        {
+            "sheet": "Observation",
+            "column": "count",
+            "value": None,
+            "rows": 1,
+            "reason": "default rejected",
+            "question": None,
+        }
     ]
 
 
@@ -777,6 +793,7 @@ def test_run_reports_needs_value_and_keeps_the_group_in_remaining():
         {
             "sheet": "Observation",
             "column": "count",
+            "value": None,
             "rows": 1,
             "reason": "resolver produced no output",
             "question": None,
@@ -1053,6 +1070,7 @@ def test_unanswered_question_is_recorded_with_its_text():
     (record,) = pipe._needs_value
     assert record["reason"] == "no answer given"
     assert record["rows"] == 2
+    assert record["value"] == "Shallow"
     assert record["question"] == approval.seen_questions[0]
 
 
@@ -1084,6 +1102,7 @@ def test_blank_answer_records_needs_value():
         {
             "sheet": "Observation",
             "column": "depth",
+            "value": "Shallow",
             "rows": 1,
             "reason": "no answer given",
             "question": approval.seen_questions[0],

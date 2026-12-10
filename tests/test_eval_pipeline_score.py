@@ -24,6 +24,21 @@ def test_rows_by_outcome_splits_waiting_from_no_route():
     assert rows["no_route"] == {"groups": 2, "rows": 6, "items": [no_field, remaining]}
 
 
+def test_an_asked_group_is_not_also_counted_as_no_route():
+    asked = {"sheet": "S", "column": "mediaPlatfrom", "value": "FB", "rows": 5, "reason": "no answer given"}
+    no_field = {"sheet": "S", "column": "x", "value": "v", "rows": 4, "reason": "no schema field matches this column"}
+    still_failing = [
+        {"sheet": "S", "column": "mediaPlatfrom", "value": "FB", "kind": "parse", "count": 5},
+        {"sheet": "S", "column": "x", "value": "v", "kind": "parse", "count": 4},
+        {"sheet": "S", "column": "y", "value": "w", "kind": "parse", "count": 2},
+    ]
+
+    rows = rows_by_outcome(PipelineReport(needs_value=[asked, no_field], remaining_groups=still_failing))
+
+    assert (rows["waiting_on_human"]["groups"], rows["waiting_on_human"]["rows"]) == (1, 5)
+    assert (rows["no_route"]["groups"], rows["no_route"]["rows"]) == (2, 6)
+
+
 def test_waiting_on_human_includes_unanswered_foreign_keys():
     unanswered = {"sheet": "S", "column": "reporter", "value": "Ran", "rows": 12, "question": "Pick?"}
     to_create = {"sheet": "S", "column": "reporter", "value": "New", "rows": 3, "question": None}

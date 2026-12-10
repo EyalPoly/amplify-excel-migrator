@@ -915,6 +915,7 @@ class PreparationPipeline:
         record = {
             "sheet": sheet_name,
             "column": group["column"],
+            "value": group["value"],
             "rows": group["count"],
             "reason": reason,
             "question": question,
