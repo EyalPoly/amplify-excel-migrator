@@ -201,9 +201,9 @@ def test_no_questions():
 
 
 class ThreadNamingValueResolver(FakeValueResolver):
-    def resolve(self, sheet_name, field, bad_value, rows):
+    def resolve(self, sheet_name, field, bad_value, rows, in_use=None):
         self.threads = getattr(self, "threads", []) + [threading.current_thread().name]
-        return super().resolve(sheet_name, field, bad_value, rows)
+        return super().resolve(sheet_name, field, bad_value, rows, in_use)
 
 
 def _value_pipeline_with_pool(wb, orch, resolver, approval):

@@ -2,10 +2,12 @@ import pytest
 import pandas as pd
 
 from amplify_excel_migrator.agent.models import ApprovalResult
-from amplify_excel_migrator.agent.pipeline import PreparationPipeline, unmatched_headers
+from amplify_excel_migrator.agent.pipeline import PreparationPipeline, enum_in_use, unmatched_headers
 from amplify_excel_migrator.agent.resolvers.header import HeaderMapping
 from amplify_excel_migrator.agent.timing import TimingRecorder
+from amplify_excel_migrator.agent.work_ahead import WorkAhead
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
+from amplify_excel_migrator.schema import FieldParser
 
 
 class FakeHeaderResolver:
@@ -847,10 +849,11 @@ def _parse_failure(*pairs):
 
 class FakeValueResolver:
     def __init__(self, by_value):
-        self._by_value, self.calls = by_value, []
+        self._by_value, self.calls, self.in_use_seen = by_value, [], []
 
-    def resolve(self, sheet_name, field, bad_value, rows):
+    def resolve(self, sheet_name, field, bad_value, rows, in_use=None):
         self.calls.append((field, bad_value, rows))
+        self.in_use_seen.append(in_use)
         return self._by_value.get(bad_value)
 
 
@@ -885,6 +888,82 @@ def _failing_then_clean(*failures):
 
 def _column(wb, name):
     return wb.sheets()["Observation"][name].tolist()
+
+
+PLATFORM_FIELD = _vf(
+    "mediaPlatfrom",
+    "ObservationMediaPlatfrom",
+    is_enum=True,
+    inline_enum_values=["FACEBOOK", "FB_SHARKS_GROUP", "FB_PM"],
+)
+PLATFORM_CELLS = ["FB sharks group"] * 3 + ["FB PM"] * 2 + ["FB"] + ["junk"] * 4 + [None]
+
+
+def _platform_frame(cells=PLATFORM_CELLS):
+    return pd.DataFrame({"mediaPlatfrom": cells})
+
+
+def test_enum_in_use_lists_cells_that_parse_with_their_counts():
+    in_use = enum_in_use(_platform_frame(), "mediaPlatfrom", PLATFORM_FIELD, FieldParser())
+
+    assert in_use == [("FB sharks group", "FB_SHARKS_GROUP", 3), ("FB PM", "FB_PM", 2)]
+
+
+def test_enum_in_use_skips_cells_that_already_are_an_allowed_value():
+    cells = ["FACEBOOK"] * 9 + ["FB PM"] * 2 + ["FB"]
+
+    in_use = enum_in_use(_platform_frame(cells), "mediaPlatfrom", PLATFORM_FIELD, FieldParser())
+
+    assert in_use == [("FB PM", "FB_PM", 2)]
+
+
+def test_enum_in_use_is_limited_to_the_most_frequent():
+    field = {**PLATFORM_FIELD, "inline_enum_values": [f"V_{i}" for i in range(5)] + ["OTHER"]}
+    cells = [f"v {i}" for i in range(5) for _ in range(i + 1)]
+
+    in_use = enum_in_use(_platform_frame(cells), "mediaPlatfrom", field, FieldParser(), limit=2)
+
+    assert in_use == [("v 4", "V_4", 5), ("v 3", "V_3", 4)]
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {**PLATFORM_FIELD, "is_enum": False},
+        {**PLATFORM_FIELD, "in_groups": True},
+        {**PLATFORM_FIELD, "inline_enum_values": []},
+    ],
+)
+def test_enum_in_use_is_empty_for_non_enum_and_grouped_fields(field):
+    assert enum_in_use(_platform_frame(), "mediaPlatfrom", field, FieldParser()) == []
+
+
+@pytest.mark.parametrize("cells", [["FB"] * 3 + ["junk"] * 2, ["FB"] * 3, ["junk", None]])
+def test_enum_in_use_is_empty_when_no_other_cell_parses(cells):
+    assert enum_in_use(_platform_frame(cells), "mediaPlatfrom", PLATFORM_FIELD, FieldParser()) == []
+
+
+def _enum_value_pipeline(resolver, work_ahead):
+    wb = WorkbookEditor({"Observation": _platform_frame(["FB", "FB sharks group", "FB sharks group", "FB PM"])})
+    orch = _failing_then_clean(_parse_failure(("mediaPlatfrom", "FB")))
+    pipe = _value_pipeline(wb, orch, AnsweringHandler(), resolver)
+    pipe.schema_provider = lambda model=None: {"fields": [PLATFORM_FIELD]}
+    if work_ahead:
+        pipe._work_ahead = WorkAhead(1)
+    return pipe
+
+
+@pytest.mark.parametrize("work_ahead", [False, True])
+def test_pipeline_passes_the_evidence_to_the_resolver(work_ahead):
+    resolver = FakeValueResolver({"FB": _fix("FACEBOOK")})
+    pipe = _enum_value_pipeline(resolver, work_ahead)
+    try:
+        pipe._resolve_failures()
+    finally:
+        if pipe._work_ahead:
+            pipe._work_ahead.close()
+
+    assert resolver.in_use_seen == [[("FB sharks group", "FB_SHARKS_GROUP", 2), ("FB PM", "FB_PM", 1)]]
 
 
 def test_parse_group_map_is_approved_and_applied():

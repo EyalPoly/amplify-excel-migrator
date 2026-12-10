@@ -5,7 +5,7 @@ validators enforce that, because a small local model will otherwise invent a pla
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
@@ -79,7 +79,14 @@ def _numbers_in_cell(text: str) -> set:
     return found
 
 
-def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, expected: str) -> str:
+def _prompt(
+    sheet_name: str,
+    field: Dict[str, Any],
+    bad_text: str,
+    rows: int,
+    expected: str,
+    in_use: Optional[List[Tuple[str, str, int]]] = None,
+) -> str:
     lines = [
         f'Sheet: "{sheet_name}"',
         f'Field: "{field["name"]}", expected {expected}',
@@ -97,6 +104,13 @@ def _prompt(sheet_name: str, field: Dict[str, Any], bad_text: str, rows: int, ex
         lines.append(
             "The allowed values are identifiers made of words joined by underscores. Match the cell to the one "
             "whose words contain or mean it: the cell 'Closed' fits PERMANENTLY_CLOSED."
+        )
+    if in_use:
+        used = ", ".join(f"{cell} ({count} rows) -> {value}" for cell, value, count in in_use)
+        lines.append(f"Already in this column: {used}.")
+        lines.append(
+            "If the cell is a shorter form of a label the sheet already uses for another value, it most likely "
+            "means the remaining allowed value; otherwise ask a human."
         )
     lines.append(
         "Map it when the cell clearly says the value: for example the cell '30°' is the number 30, the cell '>5' "
@@ -121,7 +135,14 @@ class ValueResolver:
         self._max_tokens = max_tokens
         self._parser = field_parser or FieldParser()
 
-    def resolve(self, sheet_name: str, field: Dict[str, Any], bad_value: Any, rows: int) -> Optional[ValueResolution]:
+    def resolve(
+        self,
+        sheet_name: str,
+        field: Dict[str, Any],
+        bad_value: Any,
+        rows: int,
+        in_use: Optional[List[Tuple[str, str, int]]] = None,
+    ) -> Optional[ValueResolution]:
         bad_text = str(bad_value)
         # A word or unit means only a person can confirm the number it stands for, so no model answer could be used.
         if field.get("type") in _NUMBER_TYPES and any(ch.isalpha() for ch in bad_text):
@@ -147,7 +168,7 @@ class ValueResolver:
         args = structured_call(
             self._provider,
             _SYSTEM,
-            _prompt(sheet_name, field, bad_text, rows, expected),
+            _prompt(sheet_name, field, bad_text, rows, expected, in_use),
             _TOOL,
             validate=validate,
             max_tokens=self._max_tokens,

@@ -189,7 +189,9 @@ value. The model also maps each distinct bad cell value (an enum value such as `
 `23-26°`, a malformed time or URL) to one the parser accepts, but only by re-expressing what the cell already
 says: it never produces a number or date the cell doesn't contain, and never clears a cell. A value with no
 valid reading is asked of you instead. A number cell with a unit or word in it is asked of you directly, without
-calling the model. A column whose name
+calling the model. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
+of that column that map to one, with their row counts), so `FB` next to many `FB sharks group` and `FB PM` rows can be read
+as the remaining value `FACEBOOK`; the answer must still be an allowed value, or the question goes to you. A column whose name
 matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
 The model gives no explanation or confidence with a proposal, which keeps its answers short: you judge the old and new value.

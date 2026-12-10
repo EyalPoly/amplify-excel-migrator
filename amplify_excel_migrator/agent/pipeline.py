@@ -136,11 +136,30 @@ def _matching_cells(df: Any, column: str, value: Any) -> List[Any]:
     return cells
 
 
+def enum_in_use(
+    df: Any, workbook_column: str, field: Dict[str, Any], field_parser: FieldParser, limit: int = 8
+) -> List[Tuple[str, str, int]]:
+    """How the sheet already spells the field's enum values, most frequent first: `(cell, value, rows)`."""
+    allowed = field.get("inline_enum_values")
+    if not field.get("is_enum") or not allowed or field.get("in_groups"):
+        return []
+    in_use = []
+    for cell, rows in df[workbook_column].dropna().value_counts().items():
+        text = str(cell)
+        if text in allowed:
+            continue
+        value = field_parser.parse_field_input(field, field["name"], FieldParser.clean_input(cell))
+        if value is not None:
+            in_use.append((text, str(value), int(rows)))
+    return in_use[:limit]
+
+
 @dataclass
 class _ValueTarget:
     schema_field: Dict[str, Any]
     workbook_column: str
     resolver_field: Dict[str, Any]
+    in_use: List[Tuple[str, str, int]]
 
 
 @dataclass
@@ -477,7 +496,12 @@ class PreparationPipeline:
                 if not _matching_cells(sheets[sheet_name], target.workbook_column, group["value"]):
                     continue
                 job = partial(
-                    self.value_resolver.resolve, sheet_name, target.resolver_field, group["value"], group["count"]
+                    self.value_resolver.resolve,
+                    sheet_name,
+                    target.resolver_field,
+                    group["value"],
+                    group["count"],
+                    target.in_use,
                 )
                 self._queued[key] = self._work_ahead.submit("value", job)
 
@@ -572,7 +596,8 @@ class PreparationPipeline:
         if workbook_column is None:
             return "no workbook column holds this value"
         resolver_field = {**schema_field, "name": column, "in_groups": bool(schema_field.get("in_groups"))}
-        return _ValueTarget(schema_field, workbook_column, resolver_field)
+        in_use = enum_in_use(df, workbook_column, resolver_field, self._field_parser)
+        return _ValueTarget(schema_field, workbook_column, resolver_field, in_use)
 
     def _resolve_value(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], attempted: set) -> bool:
         column = group["column"]
@@ -599,7 +624,9 @@ class PreparationPipeline:
 
         res = self._answer(
             ("value", *key),
-            partial(self.value_resolver.resolve, sheet_name, resolver_field, group["value"], group["count"]),
+            partial(
+                self.value_resolver.resolve, sheet_name, resolver_field, group["value"], group["count"], target.in_use
+            ),
         )
         self.emit(
             AgentEvent(

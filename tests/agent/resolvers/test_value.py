@@ -64,6 +64,44 @@ def _resolve(field, bad, answers):
     return ValueResolver(provider).resolve("Observation", field, bad, 3), provider
 
 
+PLATFORM = _f(
+    "mediaPlatfrom",
+    "ObservationMediaPlatfrom",
+    is_enum=True,
+    inline_enum_values=["FACEBOOK", "FB_SHARKS_GROUP", "FB_PM"],
+)
+IN_USE = [("FB sharks group", "FB_SHARKS_GROUP", 3099), ("FB PM", "FB_PM", 81)]
+IN_USE_INSTRUCTION = "If the cell is a shorter form of a label the sheet already uses for another value"
+
+
+def test_prompt_shows_the_values_already_in_use():
+    provider = SequenceProvider([ASK])
+
+    ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=IN_USE)
+
+    prompt = provider.users[0]
+    assert "Already in this column: FB sharks group (3099 rows) -> FB_SHARKS_GROUP, FB PM (81 rows) -> FB_PM." in prompt
+    assert IN_USE_INSTRUCTION in prompt
+
+
+@pytest.mark.parametrize("in_use", [None, []])
+def test_prompt_has_no_evidence_lines_without_in_use(in_use):
+    provider = SequenceProvider([ASK])
+
+    ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=in_use)
+
+    assert "Already in this column" not in provider.users[0]
+    assert IN_USE_INSTRUCTION not in provider.users[0]
+
+
+def test_evidence_does_not_let_the_model_map_outside_the_allowed_values():
+    provider = SequenceProvider([_map("FB_SHARKS_GROUPS"), _map("FB_SHARKS_GROUPS")])
+
+    res = ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=IN_USE)
+
+    assert res is None and provider.calls == 2
+
+
 def test_enum_map_to_an_allowed_value_is_returned():
     res, _ = _resolve(COND, "Alive", [_map("ALIVE_AND_FREE")])
     assert res == ValueResolution("map", "ALIVE_AND_FREE")
