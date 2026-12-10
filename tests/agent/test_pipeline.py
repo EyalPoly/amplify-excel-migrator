@@ -2008,6 +2008,69 @@ def test_foreign_key_mappings_of_one_column_are_reviewed_together():
     assert _cell(wb) == ["Dror Gilat", "Arik"]
 
 
+def _capitalized_frame(reporter, photographer):
+    return pd.DataFrame({"Reporter": [reporter], "Photographer": [photographer], "count": [1]})
+
+
+def test_fk_column_is_found_by_its_camel_cased_header_before_scanning_for_the_value():
+    df = _capitalized_frame("Drorr", "Drorr")
+
+    assert fk_workbook_column(df, "photographer", "Drorr") == "Photographer"
+    assert fk_workbook_column(df, "reporter", "Drorr") == "Reporter"
+
+
+def test_same_unmatched_value_mapped_in_two_capitalized_columns_is_applied_to_each():
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _fk_failure("photographer", "Drorr", DROR_AND_ARIK),
+    ]
+    approval = AnsweringHandler()
+    resolutions = [FkResolution("map", "Dror Gilat"), FkResolution("map", "Arik")]
+    pipe, wb, _ = _pick_pipeline(_capitalized_frame("Drorr", "Drorr"), failures, approval, resolutions)
+
+    pipe._resolve_failures()
+
+    assert _cell(wb, "Reporter") == ["Dror Gilat"]
+    assert _cell(wb, "Photographer") == ["Arik"]
+
+
+def test_pick_for_the_second_column_is_not_written_into_the_first():
+    photographers = [{"name": "Dror Gilad", "id": "id-5", "score": 0.7}]
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _fk_failure("photographer", "Drorr", photographers),
+    ]
+    approval = AnsweringHandler(answers=["", "Dror Gilad"])
+    pipe, wb, _ = _pick_pipeline(_capitalized_frame("Drorr", "Drorr"), failures, approval, [ASK_HUMAN, ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert _cell(wb, "Reporter") == ["Drorr"]
+    assert _cell(wb, "Photographer") == ["Dror Gilad"]
+
+
+@pytest.mark.parametrize("raw", ["Drorr ", "‏Drorr", " Drorr‏ "])
+def test_pick_replaces_a_cell_the_transformer_reported_in_cleaned_form(raw):
+    approval = AnsweringHandler(answers=["Arik"])
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(_reporter_frame(raw), failures, approval, [ASK_HUMAN])
+
+    pipe._resolve_failures()
+
+    assert _cell(wb) == ["Arik"]
+
+
+def test_approved_model_mapping_replaces_a_cell_with_surrounding_spaces():
+    failures = [_fk_failure("reporter", "Drorr", DROR_AND_ARIK)]
+    pipe, wb, _ = _pick_pipeline(
+        _reporter_frame("Drorr "), failures, AnsweringHandler(), [FkResolution("map", "Dror Gilat")]
+    )
+
+    pipe._resolve_failures()
+
+    assert _cell(wb) == ["Dror Gilat"]
+
+
 def test_review_batch_below_one_is_rejected():
     with pytest.raises(ValueError):
         PreparationPipeline(None, None, None, None, None, lambda e: None, None, None, review_batch=0)

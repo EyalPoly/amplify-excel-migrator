@@ -31,6 +31,12 @@ def fk_workbook_column(df: Any, group_column: str, bad_value: Any) -> Optional[s
     for cand in (group_column, f"{group_column}Id"):
         if cand in df.columns:
             return cand
+    # A 'Reporter' header is read as the reporter field. Scanning for the value instead would find whichever
+    # column holds it first, and a second FK column holding the same text would be written into the wrong one.
+    for cand in (group_column, f"{group_column}Id"):
+        header = workbook_column_for(df, cand)
+        if header is not None:
+            return header
     for col in df.columns:
         try:
             if (df[col] == bad_value).any():
@@ -583,7 +589,8 @@ class PreparationPipeline:
         """Put an unresolved foreign key to the human as a pick among the candidate records."""
         skipped = self._needs_create if create else self._needs_human
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
-        if column is None:
+        cells = _matching_cells(sheets[sheet_name], column, group["value"]) if column else []
+        if not cells:
             skipped.append(_fk_record(sheet_name, group))
             return False
         candidates = group["closest_existing"]
@@ -594,7 +601,7 @@ class PreparationPipeline:
         if pick is None:
             skipped.append(_fk_record(sheet_name, group, question))
             return False
-        self.workbook.apply_value_mapping(sheet_name, column, group["value"], pick)
+        self._write_cells(sheet_name, column, cells, pick)
         return True
 
     def _ask_fk_pick(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> Tuple[Optional[str], str]:
@@ -632,7 +639,8 @@ class PreparationPipeline:
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
-        if column is None:
+        cells = _matching_cells(sheets[sheet_name], column, group["value"]) if column else []
+        if not cells:
             return self._pick_fk(sheet_name, group, sheets)
         mapping = ValueMapping(
             id=_mapping_id(sheet_name, column, group["value"], res.to_value),
@@ -645,7 +653,7 @@ class PreparationPipeline:
         )
 
         def apply() -> bool:
-            self.workbook.apply_value_mapping(sheet_name, column, group["value"], res.to_value)
+            self._write_cells(sheet_name, column, cells, res.to_value)
             return True
 
         return self._queue_mapping(
