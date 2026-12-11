@@ -194,7 +194,8 @@ answer, or you rejected its mapping) is put to you as a pick among the closest r
 name (matched ignoring case and spacing; a name that matches nothing is asked once more, then skipped) or leave it blank
 to skip. Your pick is applied without a second approval, and the same value with the same candidates in another column
 is not asked again. A cell that lists several people (`Ran Golan , Naama Alon`, split on `,` `+` `&` `;` `/`, line breaks
-and `and`) skips the model and offers each person it names first, because a field holds one person. A skipped value
+and `and`) skips the model and offers each person it names first, because a field holds one person. A cell of four or
+more words with no separator (`Chen Zur Omer Asiscovitch`) is searched for record names of two or three words, longest first. A skipped value
 stays in `needs_human` (or `needs_create` when the model wanted to create it) with its row count and the question asked;
 creating missing records is not done. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
 of that column that map to one, with their row counts), so `FB` next to many `FB sharks group` and `FB PM` rows can be read

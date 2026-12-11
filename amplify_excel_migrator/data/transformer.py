@@ -41,6 +41,9 @@ def normalize_name(value: Any) -> str:
     return " ".join(str(FieldParser.clean_input(value)).split()).casefold()
 
 
+# A shorter cell is more likely one person's full name than two people written together.
+_RUN_TOGETHER_MIN_WORDS = 4
+_RUN_TOGETHER_LONGEST_NAME = 3
 _NAME_SEPARATOR = re.compile(r"[,+&;/\r\n]|\s+and\s+", re.IGNORECASE)
 
 
@@ -324,15 +327,37 @@ class DataTransformer:
     def _people_named_in(value: Any, related: Dict[str, Any]) -> List[Dict[str, Any]]:
         """The records a multi-person cell names, so a person can pick the one a single field should hold."""
         parts = split_names(value)
-        if len(parts) < 2:
+        if len(parts) == 1 and len(parts[0].split()) >= _RUN_TOGETHER_MIN_WORDS:
+            names = DataTransformer._record_names_within(parts[0].split(), related)
+        elif len(parts) >= 2:
+            names = [DataTransformer._record_name(part, related) for part in parts]
+        else:
             return []
         lookup = related["lookup"]
-        people: Dict[str, Dict[str, Any]] = {}
-        for part in parts:
-            name = part if part in lookup else DataTransformer._differently_spelled_name(part, related)
-            if name is not None and name not in people:
-                people[name] = {"name": name, "id": lookup[name], "score": 1.0, "part": True}
-        return list(people.values())
+        return [
+            {"name": name, "id": lookup[name], "score": 1.0, "part": True}
+            for name in dict.fromkeys(name for name in names if name is not None)
+        ]
+
+    @staticmethod
+    def _record_name(text: str, related: Dict[str, Any]) -> Optional[str]:
+        return text if text in related["lookup"] else DataTransformer._differently_spelled_name(text, related)
+
+    @staticmethod
+    def _record_names_within(words: List[str], related: Dict[str, Any]) -> List[Optional[str]]:
+        """Records named by runs of words, longest first, for people written side by side with no separator."""
+        names: List[Optional[str]] = []
+        start = 0
+        while start < len(words):
+            for size in range(min(_RUN_TOGETHER_LONGEST_NAME, len(words) - start), 1, -1):
+                name = DataTransformer._record_name(" ".join(words[start : start + size]), related)
+                if name is not None:
+                    names.append(name)
+                    start += size
+                    break
+            else:
+                start += 1
+        return names
 
     @staticmethod
     def _differently_spelled_name(value: Any, related: Dict[str, Any]) -> Optional[str]:

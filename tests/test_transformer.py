@@ -1673,6 +1673,33 @@ def test_cell_with_separator_but_no_matching_part_has_no_part_candidates():
     assert not any("part" in c for c in candidates)
 
 
+def test_people_run_together_without_a_separator_are_found_by_their_words():
+    candidates = _candidates("Chen Zur Omer Asiscovitch", "Chen Zur", "Omer Asiscovitch", "Alon Rabinovich")
+
+    assert candidates[:2] == [
+        {"name": "Chen Zur", "id": "id-Chen Zur", "score": 1.0, "part": True},
+        {"name": "Omer Asiscovitch", "id": "id-Omer Asiscovitch", "score": 1.0, "part": True},
+    ]
+
+
+def test_a_run_together_cell_offers_the_one_person_it_names_first():
+    candidates = _candidates("Chen Zur Omer Asiscovitch", "Chen Zur", "Alon Rabinovich")
+
+    assert candidates[0] == {"name": "Chen Zur", "id": "id-Chen Zur", "score": 1.0, "part": True}
+
+
+def test_a_longer_record_name_wins_over_the_shorter_one_inside_it():
+    candidates = _candidates("Carmit Shatzman David Inbal Alterman", "Carmit Shatzman David", "Carmit Shatzman")
+
+    assert [c["name"] for c in candidates if c.get("part")] == ["Carmit Shatzman David"]
+
+
+def test_a_short_cell_is_not_searched_for_names_inside_it():
+    candidates = _candidates("Yael Lavi Efrat", "Yael Lavi", "Yael Avivi Bar")
+
+    assert not any("part" in c for c in candidates)
+
+
 def test_single_name_cell_has_no_part_candidates():
     candidates = _candidates("Ran Golen", "Ran Golan")
 
