@@ -194,11 +194,13 @@ answer, or you rejected its mapping) is put to you as a pick among the closest r
 name (matched ignoring case and spacing; a name that matches nothing is asked once more, then skipped) or leave it blank
 to skip. Your pick is applied without a second approval, and the same value with the same candidates in another column
 is not asked again. A cell that lists several people (`Ran Golan , Naama Alon`, split on `,` `+` `&` `;` `/`, line breaks
-and `and`) skips the model and offers each person it names first, because a field holds one person. A skipped value
+and `and`) skips the model and offers each person it names first, because a field holds one person. A cell of four or
+more words with no separator (`Chen Zur Omer Asiscovitch`) is searched for record names of two or three words, longest first. A skipped value
 stays in `needs_human` (or `needs_create` when the model wanted to create it) with its row count and the question asked;
 creating missing records is not done. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
 of that column that map to one, with their row counts), so `FB` next to many `FB sharks group` and `FB PM` rows can be read
-as the remaining value `FACEBOOK`; the answer must still be an allowed value, or the question goes to you. A column whose name
+as the remaining value `FACEBOOK` (a one-word cell is also checked against the allowed values it could abbreviate,
+its letters appearing in order, that no other label in the column stands for, and the prompt names them); the answer must still be an allowed value, or the question goes to you. A column whose name
 matches a field but whose values don't fit it (a `Time` column holding `Light`/`Morning`) is offered for
 renaming (here to `timeSpecifier`). Every proposal is human-approved; termination is bounded (no agentic loop).
 The model's value and foreign-key mappings for one column are reviewed together, up to 10 per proposal
