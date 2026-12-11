@@ -67,6 +67,25 @@ def _enum_hint(allowed: List[str], cell_text: str) -> List[str]:
     return [v for v in allowed if cell_words & (set(v.casefold().split("_")) - _FILLER_WORDS)]
 
 
+def _letters(text: str) -> str:
+    return "".join(ch for ch in text.casefold() if ch.isalnum())
+
+
+def _unclaimed_values(allowed: List[str], cell_text: str, in_use: List[Tuple[str, str, int]]) -> List[str]:
+    """Allowed values a one-word cell could abbreviate (its letters appear in order) that the sheet's other labels
+    do not already stand for, so 'FB' beside 'FB sharks group' and 'FB PM' points at FACEBOOK."""
+    cell = _letters(cell_text)
+    if len(cell_text.split()) != 1 or len(cell) < 2:
+        return []
+    claimed = {value for _, value, _ in in_use}
+
+    def abbreviates(value: str) -> bool:
+        remaining = iter(_letters(value))
+        return all(ch in remaining for ch in cell)
+
+    return [v for v in allowed if v not in claimed and abbreviates(v)]
+
+
 def _numbers(text: str) -> set:
     return {float(n) for n in _NUMBER.findall(text)}
 
@@ -108,10 +127,12 @@ def _prompt(
     if in_use:
         used = ", ".join(f"{cell} ({count} rows) -> {value}" for cell, value, count in in_use)
         lines.append(f"Already in this column: {used}.")
-        lines.append(
-            "If the cell is a shorter form of a label the sheet already uses for another value, it most likely "
-            "means the remaining allowed value; otherwise ask a human."
-        )
+        unclaimed = _unclaimed_values(field.get("inline_enum_values") or [], bad_text, in_use)
+        if unclaimed:
+            lines.append(
+                f"'{bad_text}' may abbreviate an allowed value no other label in this column already stands for: "
+                f"{', '.join(unclaimed)}."
+            )
     lines.append(
         "Map it when the cell clearly says the value: for example the cell '30°' is the number 30, the cell '>5' "
         "is the number 5, the cell '4-6°' is the range 4-6 written without the symbol, and "

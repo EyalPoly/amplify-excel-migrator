@@ -71,7 +71,7 @@ PLATFORM = _f(
     inline_enum_values=["FACEBOOK", "FB_SHARKS_GROUP", "FB_PM"],
 )
 IN_USE = [("FB sharks group", "FB_SHARKS_GROUP", 3099), ("FB PM", "FB_PM", 81)]
-IN_USE_INSTRUCTION = "If the cell is a shorter form of a label the sheet already uses for another value"
+UNCLAIMED = "no other label in this column already stands for"
 
 
 def test_prompt_shows_the_values_already_in_use():
@@ -79,9 +79,35 @@ def test_prompt_shows_the_values_already_in_use():
 
     ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=IN_USE)
 
-    prompt = provider.users[0]
-    assert "Already in this column: FB sharks group (3099 rows) -> FB_SHARKS_GROUP, FB PM (81 rows) -> FB_PM." in prompt
-    assert IN_USE_INSTRUCTION in prompt
+    assert "Already in this column: FB sharks group (3099 rows) -> FB_SHARKS_GROUP, FB PM (81 rows) -> FB_PM." in (
+        provider.users[0]
+    )
+
+
+def test_prompt_points_an_abbreviation_at_the_allowed_value_no_other_label_uses():
+    provider = SequenceProvider([ASK])
+
+    ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=IN_USE)
+
+    assert f"'FB' may abbreviate an allowed value {UNCLAIMED}: FACEBOOK." in provider.users[0]
+
+
+def test_prompt_has_no_abbreviation_hint_when_every_fitting_value_is_in_use():
+    provider = SequenceProvider([ASK])
+
+    ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=IN_USE + [("Facebook", "FACEBOOK", 9)])
+
+    assert UNCLAIMED not in provider.users[0]
+
+
+def test_prompt_has_no_abbreviation_hint_for_a_label_of_several_words():
+    provider = SequenceProvider([ASK])
+
+    ValueResolver(provider).resolve("Observation", PLATFORM, "FB PM x", 5, in_use=IN_USE)
+
+    assert "Already in this column" in provider.users[0]
+    assert UNCLAIMED not in provider.users[0]
+    assert "ask a human" not in provider.users[0].split("Already in this column")[1].split("Map it")[0]
 
 
 @pytest.mark.parametrize("in_use", [None, []])
@@ -91,7 +117,7 @@ def test_prompt_has_no_evidence_lines_without_in_use(in_use):
     ValueResolver(provider).resolve("Observation", PLATFORM, "FB", 655, in_use=in_use)
 
     assert "Already in this column" not in provider.users[0]
-    assert IN_USE_INSTRUCTION not in provider.users[0]
+    assert UNCLAIMED not in provider.users[0]
 
 
 def test_evidence_does_not_let_the_model_map_outside_the_allowed_values():
