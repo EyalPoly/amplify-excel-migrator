@@ -149,16 +149,35 @@ def test_reconcile_drops_mapping_to_nonexistent_field():
 
 from amplify_excel_migrator.agent.pipeline import fk_workbook_column
 from amplify_excel_migrator.agent.resolvers.fk import FkResolution
-from amplify_excel_migrator.migration.models import FieldError, MigrationPlan, RecordFailure, SheetPlan
+from amplify_excel_migrator.migration.models import (
+    FieldError,
+    MigrationPlan,
+    NewRecordShape,
+    RecordFailure,
+    SheetPlan,
+)
 
 
 class FakeOrchestrator:
     """Returns scripted plans in order; records execute() calls."""
 
-    def __init__(self, plans, names=None):
+    def __init__(self, plans, names=None, shapes=None, create_error=None):
         self._plans = list(plans)
         self._names = names or {}
+        self._shapes = shapes or {}
+        self._create_error = create_error
         self.executed = []
+        self.created = []
+
+    def lookup_names(self, model):
+        return self._names.get(model, {})
+
+    def new_record_shape(self, model):
+        return self._shapes.get(model)
+
+    def create_record(self, model, data):
+        self.created.append((model, data))
+        return self._create_error
 
     def build_plan(self):
         return self._plans.pop(0) if len(self._plans) > 1 else self._plans[0]
@@ -1607,16 +1626,26 @@ DROR_AND_ARIK = [
 ASK_HUMAN = FkResolution("ask_human", None)
 
 
-def _pick_pipeline(df, failures, approval, resolutions, names=None, work_ahead=0, events=None):
+def _pick_pipeline(
+    df,
+    failures,
+    approval,
+    resolutions,
+    names=None,
+    work_ahead=0,
+    events=None,
+    orch=None,
+    schema_provider=_fk_schema_provider,
+):
     wb = WorkbookEditor({"Observation": df})
-    orch = FakeOrchestrator([_plan("Observation", failures), _plan("Observation", [])], names=names)
+    orch = orch or FakeOrchestrator([_plan("Observation", failures), _plan("Observation", [])], names=names)
     fk = FakeFkResolver(resolutions)
     pipe = PreparationPipeline(
         None,
         orch,
         wb,
         approval,
-        _fk_schema_provider,
+        schema_provider,
         events.append if events is not None else (lambda e: None),
         None,
         fk,
@@ -2122,3 +2151,249 @@ def test_approved_model_mapping_replaces_a_cell_with_surrounding_spaces():
 def test_review_batch_below_one_is_rejected():
     with pytest.raises(ValueError):
         PreparationPipeline(None, None, None, None, None, lambda e: None, None, None, review_batch=0)
+
+
+ADD_REPORTER = "Add 'New Person' as a new Reporter"
+CREATE = FkResolution("create", None)
+
+
+def _one_reporter_model(model=None):
+    return {
+        "fields": [
+            _vf("reporterId", "ID", is_id=True, is_scalar=False, related_model="Reporter"),
+            _vf("photographerId", "ID", is_id=True, is_scalar=False, related_model="Reporter"),
+            _vf("count", "Int"),
+        ]
+    }
+
+
+def _add_as_new(
+    df=None,
+    answers=(ADD_REPORTER,),
+    verdicts=(CREATE,),
+    team_model=None,
+    names=None,
+    failures=None,
+    value="New Person",
+    create_error=None,
+    **pipeline_settings,
+):
+    """A pipeline whose Reporter model can be created from a name, after resolving its failures."""
+    df = _reporter_frame(value) if df is None else df
+    failures = failures or [_fk_failure("reporter", value, DROR_AND_ARIK)]
+    orch = FakeOrchestrator(
+        [_plan("Observation", failures), _plan("Observation", [])],
+        names=names,
+        shapes={"Reporter": NewRecordShape("name", team_model)},
+        create_error=create_error,
+    )
+    approval = AnsweringHandler(answers=list(answers))
+    events = []
+    pipe, wb, _ = _pick_pipeline(df, failures, approval, list(verdicts), orch=orch, events=events, **pipeline_settings)
+    pipe._resolve_failures()
+    return pipe, wb, orch, approval, events
+
+
+def test_create_verdict_lists_add_as_new_first():
+    _, _, _, approval, _ = _add_as_new(answers=[""])
+
+    assert approval.seen_choices == [[ADD_REPORTER, "Dror Gilat", "Arik"]]
+
+
+def test_ask_human_verdict_lists_add_as_new_last():
+    _, _, _, approval, _ = _add_as_new(answers=[""], verdicts=[ASK_HUMAN])
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik", ADD_REPORTER]]
+
+
+def test_rejected_model_mapping_offers_add_as_new_last():
+    approval = AnsweringHandler(answers=[""], approve=lambda mapping: False)
+    failures = [_fk_failure("reporter", "New Person", DROR_AND_ARIK)]
+    orch = FakeOrchestrator(
+        [_plan("Observation", failures), _plan("Observation", [])], shapes={"Reporter": NewRecordShape("name", None)}
+    )
+    pipe, _, _ = _pick_pipeline(
+        _reporter_frame("New Person"), failures, approval, [FkResolution("map", "Arik")], orch=orch
+    )
+
+    pipe._resolve_failures()
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik", ADD_REPORTER]]
+
+
+def test_no_add_as_new_when_the_model_needs_more_fields():
+    approval = AnsweringHandler(answers=[""])
+    failures = [_fk_failure("reporter", "New Person", DROR_AND_ARIK)]
+    pipe, _, _ = _pick_pipeline(_reporter_frame("New Person"), failures, approval, [CREATE])
+
+    pipe._resolve_failures()
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik"]]
+    assert pipe.orchestrator.created == []
+
+
+def test_add_as_new_creates_the_record_and_reports_it():
+    pipe, wb, orch, approval, events = _add_as_new()
+
+    assert orch.created == [("Reporter", {"name": "New Person"})]
+    assert len(approval.seen_questions) == 1
+    assert _cell(wb) == ["New Person"]
+    assert pipe._needs_create == []
+    (payload,) = [e.payload for e in events if e.kind == "record_created"]
+    assert payload == {"sheet": "Observation", "column": "reporter", "model": "Reporter", "value": "New Person"}
+
+
+def test_create_verdict_alone_never_writes():
+    _, _, orch, _, _ = _add_as_new(answers=[""])
+
+    assert orch.created == []
+
+
+def test_typed_label_in_other_case_also_creates():
+    _, _, orch, _, _ = _add_as_new(answers=["add 'new person' as a new reporter"])
+
+    assert orch.created == [("Reporter", {"name": "New Person"})]
+
+
+def test_add_as_new_in_two_columns_creates_once():
+    df = pd.DataFrame({"reporterId": ["New Person"], "photographerId": ["New Person"], "count": [1]})
+    failures = [_fk_failure(column, "New Person", DROR_AND_ARIK) for column in ("reporter", "photographer")]
+
+    pipe, _, orch, approval, events = _add_as_new(
+        df=df, failures=failures, verdicts=[CREATE, CREATE], schema_provider=_one_reporter_model
+    )
+
+    assert len(orch.created) == 1
+    assert len(approval.seen_questions) == 1
+    assert [e.kind for e in events].count("record_created") == 1
+    assert pipe._needs_create == []
+
+
+def test_add_as_new_for_two_spellings_of_a_name_creates_once():
+    # The next dry run matches names apart from case and spacing, so a second record would be a duplicate.
+    df = _reporter_frame("New Person", "new  person")
+    failures = [_fk_failure("reporter", value, DROR_AND_ARIK) for value in ("New Person", "new  person")]
+
+    _, _, orch, _, _ = _add_as_new(
+        df=df,
+        failures=failures,
+        verdicts=[CREATE, CREATE],
+        answers=[ADD_REPORTER, "Add 'new  person' as a new Reporter"],
+    )
+
+    assert orch.created == [("Reporter", {"name": "New Person"})]
+
+
+def test_a_name_added_as_new_can_be_typed_for_a_later_question():
+    df = _reporter_frame("New Person", "Nu Person")
+    failures = [_fk_failure("reporter", value, DROR_AND_ARIK) for value in ("New Person", "Nu Person")]
+
+    _, wb, _, approval, _ = _add_as_new(
+        df=df, failures=failures, verdicts=[CREATE, ASK_HUMAN], answers=[ADD_REPORTER, "new person"]
+    )
+
+    assert len(approval.seen_questions) == 2
+    assert _cell(wb) == ["New Person", "New Person"]
+
+
+def test_failed_create_goes_to_needs_create_with_the_error():
+    pipe, wb, _, _, events = _add_as_new(create_error="denied", verdicts=[ASK_HUMAN])
+
+    assert pipe._needs_create == [
+        {
+            "sheet": "Observation",
+            "column": "reporter",
+            "value": "New Person",
+            "rows": 1,
+            "question": _pick_question("New Person"),
+            "error": "denied",
+        }
+    ]
+    assert pipe._needs_human == []
+    assert _cell(wb) == ["New Person"]
+    assert "record_created" not in [e.kind for e in events]
+
+
+def test_add_as_new_reused_in_a_column_that_cannot_create_it_is_left_alone():
+    df = pd.DataFrame({"reporterId": ["New Person"], "photographerId": ["New Person"], "count": [1]})
+    failures = [_fk_failure(column, "New Person", DROR_AND_ARIK) for column in ("reporter", "photographer")]
+
+    # _fk_schema_provider sends photographer to a model that has no shape.
+    pipe, wb, orch, _, _ = _add_as_new(df=df, failures=failures, verdicts=[CREATE, CREATE])
+
+    assert len(orch.created) == 1
+    assert [(g["column"], g["value"]) for g in pipe._needs_create] == [("photographer", "New Person")]
+    assert _cell(wb, "photographerId") == ["New Person"]
+
+
+def test_no_add_as_new_for_a_cell_naming_several_people():
+    cell = "Ran Golan , Naama Alon"
+    approval = AnsweringHandler(answers=[""])
+    failures = [_fk_failure("reporter", cell, PEOPLE_IN_CELL)]
+    orch = FakeOrchestrator(
+        [_plan("Observation", failures), _plan("Observation", [])], shapes={"Reporter": NewRecordShape("name", None)}
+    )
+    pipe, _, _ = _pick_pipeline(_reporter_frame(cell), failures, approval, [], orch=orch)
+
+    pipe._resolve_failures()
+
+    assert approval.seen_choices == [["Ran Golan", "Naama Alon", "Dror Gilat"]]
+
+
+TEAMS = {"Group": {"Dolphins": "g-1", "Sharks": "g-2"}}
+
+
+def _team_frame(column="groupId", teams=("g-1", "g-1"), reporters=("New Person", "New Person")):
+    return pd.DataFrame({"reporterId": list(reporters), column: list(teams), "count": [1] * len(reporters)})
+
+
+@pytest.mark.parametrize(
+    "column, teams",
+    [
+        ("groupId", ("g-1", "g-1")),
+        ("groupId", ("Dolphins", "Dolphins")),
+        ("group", ("dolphins", "Dolphins ")),
+        ("Group", ("g-1", "Dolphins")),
+        ("group", ("Dolphins", None)),
+    ],
+)
+def test_add_as_new_copies_the_rows_single_group(column, teams):
+    _, _, orch, _, _ = _add_as_new(df=_team_frame(column, teams), team_model="Group", names=TEAMS)
+
+    assert orch.created == [("Reporter", {"name": "New Person", "groupId": "g-1"})]
+
+
+def test_add_as_new_ignores_the_group_of_rows_without_the_value():
+    df = _team_frame(teams=("g-1", "g-2"), reporters=("New Person", "Arik"))
+
+    _, _, orch, _, _ = _add_as_new(df=df, team_model="Group", names=TEAMS)
+
+    assert orch.created == [("Reporter", {"name": "New Person", "groupId": "g-1"})]
+
+
+@pytest.mark.parametrize(
+    "df",
+    [
+        _team_frame(teams=("g-1", "g-2")),
+        _team_frame(teams=("Whales", "Whales")),
+        _team_frame(teams=("g-1", "Whales")),
+        _team_frame(teams=(None, None)),
+        _reporter_frame("New Person", "New Person"),
+    ],
+    ids=["two groups", "unknown group", "one unknown", "blank group", "no group column"],
+)
+def test_no_add_as_new_without_one_known_group(df):
+    _, _, orch, approval, _ = _add_as_new(df=df, team_model="Group", names=TEAMS, answers=[""])
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik"]]
+    assert orch.created == []
+
+
+def test_a_new_run_forgets_the_records_the_last_one_added():
+    pipe, _, orch, _, _ = _add_as_new()
+    orch._plans = [_plan("Observation", [])]
+
+    pipe.header_resolver = FakeHeaderResolver([])
+    pipe.run()
+
+    assert pipe._created == {}

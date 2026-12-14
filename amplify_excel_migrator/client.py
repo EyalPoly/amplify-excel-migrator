@@ -58,6 +58,9 @@ class AmplifyClient:
     def build_foreign_key_lookups(self, df, parsed_model_structure: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         return self._executor.build_foreign_key_lookups(df, parsed_model_structure)
 
+    def build_model_lookup(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return self._executor.build_model_lookup(model_name, parsed_model_structure)
+
     def get_model_records(self, model_name: str, field_parser) -> tuple[List[Dict], str]:
         raw_structure = self.get_model_structure(model_name)
         parsed_structure = field_parser.parse_model_structure(raw_structure)

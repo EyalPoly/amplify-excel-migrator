@@ -40,6 +40,19 @@ class MigrationOrchestrator:
         """`{name: id}` of the related model as last looked up, empty when it never was."""
         return dict(self._record_names.get(related_model, {}))
 
+    def lookup_names(self, model: str) -> Dict[str, str]:
+        """Like `record_names`, but fetches a model no dry run has needed yet, such as the team of a
+        `group` column that was filled after the last one."""
+        names = self.record_names(model)
+        if names:
+            return names
+        try:
+            related = self.amplify_client.build_model_lookup(model, self._get_parsed_model_structure(model))
+        except Exception as e:
+            logger.warning(f"Could not look up {model} records: {e}")
+            return {}
+        return related["lookup"] if related else {}
+
     def new_record_shape(self, model: str) -> Optional[NewRecordShape]:
         """How to create `model` from a name, None when it needs more than that."""
         try:

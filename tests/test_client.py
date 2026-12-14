@@ -373,3 +373,28 @@ def test_forget_records_drops_only_that_model():
     client.forget_records("NeverFetched")
 
     assert client._executor.records_cache == {"Group": [{"id": "g-1"}]}
+
+
+def test_build_model_lookup_maps_live_records_by_name():
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    records = [{"id": "g-1", "name": "Dolphins"}, {"id": "g-2", "name": "Gone", "deletedAt": "2026-01-01"}]
+    client._executor.get_primary_field_name = MagicMock(return_value=("name", True, "String"))
+    client._executor._is_soft_deletable = MagicMock(return_value=True)
+    client._executor.get_records = MagicMock(return_value=records)
+
+    assert client.build_model_lookup("Group", {"fields": []}) == {
+        "lookup": {"Dolphins": "g-1"},
+        "primary_field": "name",
+    }
+    client._executor.get_records.assert_called_once_with("Group", "name", True, fields=["id", "name", "deletedAt"])
+
+
+def test_build_model_lookup_is_none_when_the_records_cannot_be_read():
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    client._executor.get_primary_field_name = MagicMock(side_effect=ValueError("boom"))
+
+    assert client.build_model_lookup("Group", {"fields": []}) is None

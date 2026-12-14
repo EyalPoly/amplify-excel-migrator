@@ -504,3 +504,35 @@ class TestCreateRecord:
 
         assert orchestrator.create_record("Reporter", {"name": "New Person"}) == "needs SUPER_ADMINS"
         mock_amplify_client.forget_records.assert_not_called()
+
+
+class TestLookupNames:
+    GROUP = {"name": "Group", "fields": [_scalar("name")]}
+
+    def test_lookup_names_fetches_a_model_no_dry_run_has_looked_up(
+        self, orchestrator, mock_amplify_client, mock_field_parser
+    ):
+        mock_field_parser.parse_model_structure.return_value = self.GROUP
+        mock_amplify_client.build_model_lookup.return_value = {"lookup": {"Dolphins": "g-1"}, "primary_field": "name"}
+
+        assert orchestrator.lookup_names("Group") == {"Dolphins": "g-1"}
+        mock_amplify_client.build_model_lookup.assert_called_once_with("Group", self.GROUP)
+
+    def test_lookup_names_uses_the_dry_run_lookup_when_there_is_one(self, orchestrator, mock_amplify_client):
+        orchestrator._record_names = {"Group": {"Dolphins": "g-1"}}
+
+        assert orchestrator.lookup_names("Group") == {"Dolphins": "g-1"}
+        mock_amplify_client.build_model_lookup.assert_not_called()
+
+    def test_lookup_names_is_empty_when_the_model_has_no_records(
+        self, orchestrator, mock_amplify_client, mock_field_parser
+    ):
+        mock_field_parser.parse_model_structure.return_value = self.GROUP
+        mock_amplify_client.build_model_lookup.return_value = None
+
+        assert orchestrator.lookup_names("Group") == {}
+
+    def test_lookup_names_is_empty_when_the_model_cannot_be_read(self, orchestrator, mock_amplify_client):
+        mock_amplify_client.get_model_structure.side_effect = ValueError("no such model")
+
+        assert orchestrator.lookup_names("Group") == {}
