@@ -177,6 +177,7 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
             "human_answers": kinds.count("human_answer"),
             "dry_runs": kinds.count("dry_run"),
             "upload_attempts": kinds.count("upload_result"),
+            "records_created": kinds.count("record_created"),
         },
         "needs_create": report.needs_create,
         "needs_human": report.needs_human,

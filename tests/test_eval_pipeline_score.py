@@ -3,6 +3,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
+from eval_agent_trajectory import MockUploader  # noqa: E402
 from eval_pipeline import rows_by_outcome, score  # noqa: E402
 
 from amplify_excel_migrator.agent.pipeline import PipelineReport  # noqa: E402
@@ -55,3 +56,18 @@ def test_score_carries_the_rows_block():
 
     assert result["rows"]["uploaded"] == 5
     assert result["rows"]["failing"] == 1
+
+
+def test_score_counts_created_records():
+    events = [{"kind": "record_created"}, {"kind": "record_created"}, {"kind": "report"}]
+
+    assert score(events, PipelineReport())["counts"]["records_created"] == 2
+
+
+def test_the_simulated_upload_failure_waits_for_the_sheet_upload():
+    uploader = MockUploader()
+
+    assert uploader.upload_records([{"name": "New Person"}], "Reporter", {}) == (1, 0, [])
+
+    success, errors, failed = uploader.upload_records([{}] * 5, "Observation", {})
+    assert (success, errors, len(failed)) == (3, 2, 2)
