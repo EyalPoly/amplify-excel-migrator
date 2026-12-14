@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from eval_agent_trajectory import DiscerningReviewer, GroundTruth, parse_answers  # noqa: E402
 from eval_pipeline import score  # noqa: E402
 
-from amplify_excel_migrator.agent.pipeline import PipelineReport  # noqa: E402
+from amplify_excel_migrator.agent.pipeline import PipelineReport, header_question  # noqa: E402
 
 
 def _reviewer(answers=None):
@@ -123,3 +123,31 @@ def test_enum_mapping_on_a_bare_sub_field_column_is_judged_against_its_enum():
 def test_pipeline_score_counts_value_resolutions():
     events = [{"kind": "value_resolution", "payload": {}}, {"kind": "report", "payload": {}}]
     assert score(events, PipelineReport())["counts"]["value_resolutions"] == 1
+
+
+def _header_reviewer(expected, header="Remark", **kwargs):
+    return DiscerningReviewer({}, GroundTruth({"Observation": {header: expected}}), **kwargs)
+
+
+@pytest.mark.parametrize("pick_first", [False, True])
+@pytest.mark.parametrize("expected, answer", [("notes", "notes"), (None, ""), ("elsewhere", "")])
+def test_a_header_question_is_answered_from_the_ground_truth(expected, answer, pick_first):
+    reviewer = _header_reviewer(expected, pick_first=pick_first)
+    question = header_question("Observation", "Remark", ["a"])
+
+    assert reviewer.answer(question, choices=["count", "notes"]) == answer
+
+
+def test_a_header_with_a_quote_is_read_whole():
+    reviewer = _header_reviewer("notes", header="Finder's note")
+    question = header_question("Observation", "Finder's note", [])
+
+    assert reviewer.answer(question, choices=["notes"]) == "notes"
+
+
+def test_an_answered_header_counts_as_an_approved_rename():
+    reviewer = _header_reviewer("notes")
+
+    reviewer.answer(header_question("Observation", "Remark", []), choices=["notes"])
+
+    assert [(e["kind"], e.get("decision")) for e in reviewer.log] == [("rename", "approved"), ("answer", None)]

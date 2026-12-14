@@ -48,6 +48,9 @@ class ApprovingHandler:
         self.seen_rename_proposals.append(proposal)
         return ApprovalResult(approved_ids=[r.id for r in proposal.renames], rejected_ids=[])
 
+    def answer(self, question, choices=None):
+        return ""
+
 
 def test_unmatched_headers_uses_camel_case():
     fields = [

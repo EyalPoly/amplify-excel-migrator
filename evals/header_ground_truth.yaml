@@ -38,7 +38,6 @@ Observation:
   Time: timeSpecifier             # values Light, Night, Morning — a daypart, not a clock time
   Report type: observationMethod  # values SCUBA diving, Freediving, Spearfishing
   Media: mediaPlatfrom            # values FB, youtube, whatsapp — the platform (field is misspelled in the schema)
-  Documentation: mediaSourceId    # values P, V, PV — photo/video, the media source
   By: byUser                      # values Shira, Adi — a name; byUserId is the FK, and 'By' carries no id
   checked: checkDate              # values are dates, so checkDate, not checkedByUser
 
@@ -47,7 +46,8 @@ Observation:
   Sex: null                       # why: nested individualGroups.sex
   Condition: null                 # why: nested individualGroups.condition
   Common name Hebrew: null        # why: schema has no Hebrew-name field
-  Length (cm): null               # why: fish length; `distance` is the horizontal distance in 'Distance [m]'
-  Disk length: null               # why: no corresponding schema field
-  Width: null                     # why: no corresponding schema field
+  Length (cm): length             # individualGroups.length, a range splits into groups
+  Disk length: diskLength         # individualGroups.diskLength, matches by name
+  Width: width                    # individualGroups.width, matches by name
+  Documentation: null             # why: codes P, V, PV; Observation has no field for them
   Photo use: null                 # why: credit/permission text; no corresponding schema field
