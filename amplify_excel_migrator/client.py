@@ -82,6 +82,10 @@ class AmplifyClient:
 
         return records or [], primary_field
 
+    def forget_records(self, model_name: str) -> None:
+        """Drop the cached records of a model so the next lookup refetches them."""
+        self._executor.records_cache.pop(model_name, None)
+
     def call_mutation(
         self,
         mutation_name: str,

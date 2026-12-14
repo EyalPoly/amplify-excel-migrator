@@ -7,7 +7,7 @@ import pandas as pd
 from amplify_excel_migrator.data.transformer import DataTransformer
 from amplify_excel_migrator.schema import FieldParser
 from amplify_excel_migrator.migration.orchestrator import MigrationOrchestrator
-from amplify_excel_migrator.migration.models import RecordFailure, FieldError, FkLink
+from amplify_excel_migrator.migration.models import RecordFailure, FieldError, FkLink, NewRecordShape
 
 
 @pytest.fixture
@@ -411,3 +411,96 @@ class TestGetParsedModelStructure:
 
         with pytest.raises(ValueError, match="IndividualGroup"):
             orchestrator._get_parsed_model_structure("Observation")
+
+
+def _scalar(name, required=True, **extra):
+    return {"name": name, "type": "String", "is_required": required, "is_scalar": True, **extra}
+
+
+class TestNewRecordShape:
+    @pytest.fixture(autouse=True)
+    def reporter_model(self, mock_amplify_client, mock_field_parser):
+        mock_field_parser.metadata_fields = FieldParser().metadata_fields
+        mock_amplify_client.get_primary_field_name.return_value = ("name", False, "String")
+
+    def _shape(self, orchestrator, mock_field_parser, *fields):
+        mock_field_parser.parse_model_structure.return_value = {"name": "Reporter", "fields": list(fields)}
+        return orchestrator.new_record_shape("Reporter")
+
+    def test_new_record_shape_for_a_model_needing_only_its_name(self, orchestrator, mock_field_parser):
+        shape = self._shape(
+            orchestrator, mock_field_parser, _scalar("id"), _scalar("name"), _scalar("email", required=False)
+        )
+
+        assert shape == NewRecordShape("name", None)
+
+    def test_new_record_shape_carries_the_team_model_when_group_is_required(self, orchestrator, mock_field_parser):
+        shape = self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("groupId", related_model="Team"))
+
+        assert shape == NewRecordShape("name", "Team")
+
+    def test_new_record_shape_assumes_the_group_model_when_the_team_field_names_none(
+        self, orchestrator, mock_field_parser
+    ):
+        shape = self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("groupId"))
+
+        assert shape == NewRecordShape("name", "Group")
+
+    def test_new_record_shape_ignores_an_optional_group(self, orchestrator, mock_field_parser):
+        shape = self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("groupId", required=False))
+
+        assert shape == NewRecordShape("name", None)
+
+    def test_new_record_shape_is_none_when_another_field_is_required(self, orchestrator, mock_field_parser):
+        assert self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("phone")) is None
+
+    def test_new_record_shape_is_none_without_a_primary_field(
+        self, orchestrator, mock_amplify_client, mock_field_parser
+    ):
+        mock_amplify_client.get_primary_field_name.return_value = ("", False, "String")
+
+        assert self._shape(orchestrator, mock_field_parser, _scalar("name", required=False)) is None
+
+    def test_new_record_shape_is_none_when_the_model_cannot_be_read(self, orchestrator, mock_amplify_client):
+        mock_amplify_client.get_model_structure.side_effect = ValueError("no such model")
+
+        assert orchestrator.new_record_shape("Reporter") is None
+
+
+class TestCreateRecord:
+    PARSED = {"name": "Reporter", "fields": [_scalar("name")]}
+
+    @pytest.fixture(autouse=True)
+    def reporter_model(self, mock_field_parser):
+        mock_field_parser.parse_model_structure.return_value = self.PARSED
+
+    def test_create_record_uploads_through_the_batch_uploader_and_forgets_the_cache(
+        self, orchestrator, mock_amplify_client, mock_batch_uploader
+    ):
+        mock_batch_uploader.upload_records.return_value = (1, 0, [])
+
+        assert orchestrator.create_record("Reporter", {"name": "New Person"}) is None
+        mock_batch_uploader.upload_records.assert_called_once_with([{"name": "New Person"}], "Reporter", self.PARSED)
+        mock_amplify_client.forget_records.assert_called_once_with("Reporter")
+
+    def test_create_record_counts_an_existing_record_as_success(
+        self, orchestrator, mock_amplify_client, mock_batch_uploader
+    ):
+        # The uploader reports a skipped duplicate as one "error" with no failed record.
+        mock_batch_uploader.upload_records.return_value = (0, 1, [])
+
+        assert orchestrator.create_record("Reporter", {"name": "New Person"}) is None
+        mock_amplify_client.forget_records.assert_called_once_with("Reporter")
+
+    def test_create_record_returns_the_upload_error(self, orchestrator, mock_amplify_client, mock_batch_uploader):
+        failed = {"primary_field": "name", "primary_field_value": "New Person", "error": "denied"}
+        mock_batch_uploader.upload_records.return_value = (0, 1, [failed])
+
+        assert orchestrator.create_record("Reporter", {"name": "New Person"}) == "denied"
+        mock_amplify_client.forget_records.assert_not_called()
+
+    def test_create_record_returns_a_raised_error(self, orchestrator, mock_amplify_client, mock_batch_uploader):
+        mock_batch_uploader.upload_records.side_effect = ValueError("needs SUPER_ADMINS")
+
+        assert orchestrator.create_record("Reporter", {"name": "New Person"}) == "needs SUPER_ADMINS"
+        mock_amplify_client.forget_records.assert_not_called()

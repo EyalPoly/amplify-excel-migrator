@@ -361,3 +361,15 @@ def test_amplify_client_forwards_enable_duplicate_check():
 
     client = AmplifyClient(api_endpoint="https://example.com/graphql", enable_duplicate_check=False)
     assert client._executor.enable_duplicate_check is False
+
+
+def test_forget_records_drops_only_that_model():
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    client._executor.records_cache.update({"Reporter": [{"id": "r-1"}], "Group": [{"id": "g-1"}]})
+
+    client.forget_records("Reporter")
+    client.forget_records("NeverFetched")
+
+    assert client._executor.records_cache == {"Group": [{"id": "g-1"}]}
