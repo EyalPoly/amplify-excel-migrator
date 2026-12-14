@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Optional, Set
 
 import pandas as pd
 
+from amplify_excel_migrator.agent.pipeline import HEADER_QUESTION
 from amplify_excel_migrator.agent.llm.openai_compatible import OpenAICompatibleProvider
 from amplify_excel_migrator.agent.models import (
     ApprovalResult,
@@ -171,14 +172,33 @@ class DiscerningReviewer:
 
     def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         # Unscripted questions are declined ("") so they surface as unresolved rather than as a guess.
-        value = next((v for field_name, v in self.answers.items() if f"'{field_name}'" in question), "")
-        if not value and self.pick_first and choices:
-            value = choices[0]
+        header = HEADER_QUESTION.match(question)
+        if header:
+            value = self._header_answer(header.group(1), header.group(2), choices or [])
+        else:
+            value = next((v for field_name, v in self.answers.items() if f"'{field_name}'" in question), "")
+            if not value and self.pick_first and choices:
+                value = choices[0]
         entry: Dict[str, Any] = {"kind": "answer", "question": question, "answer": value}
         if choices is not None:
             entry["choices"] = choices
         self.log.append(entry)
         return value
+
+    def _header_answer(self, sheet: str, header: str, choices: List[str]) -> str:
+        """A column is only ever placed where the ground truth says, so --pick-first doesn't apply."""
+        _, expected = self.ground_truth.lookup(sheet, header)
+        if expected is None or expected not in choices:
+            return ""
+        self.log.append(
+            {
+                "kind": "rename",
+                "id": f"{sheet}:{header}->{expected}",
+                "decision": "approved",
+                "reason": "answered from ground truth",
+            }
+        )
+        return expected
 
     def _judge_change(self, column: str, value: Any):
         allowed = self.field_enum_values.get(column)
