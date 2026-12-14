@@ -23,6 +23,7 @@ from amplify_excel_migrator.agent.timing import TimingRecorder
 from amplify_excel_migrator.agent.work_ahead import DEFAULT_WORK_AHEAD, WorkAhead
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.data.transformer import DataTransformer, normalize_name
+from amplify_excel_migrator.graphql.team_scope import TEAM_FIELD
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
 from amplify_excel_migrator.schema import FieldParser
 
@@ -163,6 +164,10 @@ def enum_in_use(
 
 DEFAULT_REVIEW_BATCH = 10
 
+# The pick that means "add the value as a new record". A cell can't hold a NUL, so it is no record's name.
+_CREATE = "\0create"
+_UNLINKED = "the record was added, but these rows still don't link to it; run again, or check that you can read it"
+
 
 @dataclass
 class _PendingMapping:
@@ -300,6 +305,8 @@ class PreparationPipeline:
         self._needs_human: List[Dict[str, Any]] = []
         self._needs_value: List[Dict[str, Any]] = []
         self._fk_picks: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], Optional[str]] = {}
+        # Keyed by (model, normalized value), since a dry run matches names apart from case and spacing.
+        self._created: Dict[Tuple[str, str], str] = {}
         self._field_parser = FieldParser()
 
     def _span(self, name: str) -> ContextManager[Any]:
@@ -310,6 +317,7 @@ class PreparationPipeline:
         self._needs_human = []
         self._needs_value = []
         self._fk_picks = {}
+        self._created = {}
         self._pending = []
         self._work_ahead = WorkAhead(self.work_ahead, self.timing) if self.work_ahead > 0 else None
         try:
@@ -343,6 +351,7 @@ class PreparationPipeline:
         remaining_groups: List[Dict[str, Any]] = []
         failed_total = 0
         for sheet in final_plan.sheets:
+            self._record_unlinked(sheet.sheet_name, sheet.parsing_failures)
             summary = summarize_failures(sheet.parsing_failures, self.max_failure_groups)
             failed_total += summary["total_failed_rows"]
             for group in summary["groups"]:
@@ -603,21 +612,28 @@ class PreparationPipeline:
         candidates = group["closest_existing"]
         key = (str(group["value"]), frozenset((c["name"], c["id"]) for c in candidates))
         if key not in self._fk_picks:
-            self._fk_picks[key] = self._ask_fk_pick(sheet_name, group, sheets)
+            self._fk_picks[key] = self._ask_fk_pick(sheet_name, group, create)
         pick = self._fk_picks[key]
         if pick is None:
             skipped.append(_fk_record(sheet_name, group, _pick_question(sheet_name, group)))
             return False
+        if pick == _CREATE:
+            return self._create_fk_record(sheet_name, group)
         self._write_cells(sheet_name, column, cells, pick)
         return True
 
-    def _ask_fk_pick(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> Optional[str]:
+    def _ask_fk_pick(self, sheet_name: str, group: Dict[str, Any], create: bool) -> Optional[str]:
         candidates = group["closest_existing"]
         choices = list(
             dict.fromkeys([c["name"] for c in candidates if c.get("part")] + [c["name"] for c in candidates])
         )
         question = _pick_question(sheet_name, group)
         known = self._known_names(sheet_name, group["column"], choices)
+        add_new = None
+        new_record = self._new_record(sheet_name, group)
+        if new_record is not None:
+            add_new = f"Add {str(group['value'])!r} as a new {new_record[0]}"
+            choices = [add_new, *choices] if create else [*choices, add_new]
         asked = question
         for _ in range(2):
             with self._span("approval"):
@@ -636,16 +652,107 @@ class PreparationPipeline:
             )
             if not answer:
                 break
+            if add_new is not None and normalize_name(answer) == normalize_name(add_new):
+                return _CREATE
             name = _matching_name(answer, known)
             if name is not None:
                 return name
             asked = f"No record is named {answer!r}. {question}"
         return None
 
-    def _known_names(self, sheet_name: str, column: str, choices: List[str]) -> List[str]:
+    def _related_model(self, sheet_name: str, column: str) -> Optional[str]:
         schema_field = field_for_failure_column(column, self._fields_for(sheet_name))
-        related_model = DataTransformer._get_related_model(schema_field) if schema_field else None
-        return list(dict.fromkeys([*choices, *self.orchestrator.record_names(related_model)]))
+        return DataTransformer._get_related_model(schema_field) if schema_field else None
+
+    def _known_names(self, sheet_name: str, column: str, choices: List[str]) -> List[str]:
+        related_model = self._related_model(sheet_name, column)
+        added = [name for (model, _), name in self._created.items() if model == related_model]
+        return list(dict.fromkeys([*choices, *self.orchestrator.record_names(related_model), *added]))
+
+    def _new_record(self, sheet_name: str, group: Dict[str, Any]) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """The model and data that would add the value as a new record, None when it takes more than the value."""
+        if _names_several_people(group):
+            return None
+        model = self._related_model(sheet_name, group["column"])
+        shape = self.orchestrator.new_record_shape(model) if model else None
+        if model is None or shape is None:
+            return None
+        data = {shape.primary_field: str(group["value"])}
+        if shape.team_model is not None:
+            team_id = self._referring_team(model, group["value"], shape.team_model)
+            if team_id is None:
+                return None
+            data[TEAM_FIELD] = team_id
+        return model, data
+
+    def _columns_referring_to(self, sheet_name: str, df: Any, model: str) -> List[str]:
+        columns = []
+        for schema_field in self._fields_for(sheet_name):
+            if schema_field.get("is_id") and DataTransformer._get_related_model(schema_field) == model:
+                name = schema_field["name"]
+                column = workbook_column_for(df, name[:-2]) or workbook_column_for(df, name)
+                if column is not None:
+                    columns.append(column)
+        return columns
+
+    def _referring_team(self, model: str, value: Any, team_model: str) -> Optional[str]:
+        """The one team of every row that will link to the record, None when they have none, several or an
+        unknown one."""
+        key = normalize_name(value)
+        cells: List[Any] = []
+        for sheet_name, df in self.workbook.sheets().items():
+            # The order the transformer reads them in: a 'group' column wins over a 'groupId' one.
+            team_column = workbook_column_for(df, TEAM_FIELD[:-2]) or workbook_column_for(df, TEAM_FIELD)
+            if team_column is None:
+                continue
+            for column in self._columns_referring_to(sheet_name, df, model):
+                rows = df[column].map(lambda cell: pd.notna(cell) and normalize_name(cell) == key).astype(bool)
+                cells.extend(df.loc[rows, team_column].dropna().tolist())
+
+        names = self.orchestrator.lookup_names(team_model)
+        teams: set = set()
+        for cell in set(cells):
+            text = str(FieldParser.clean_input(cell))
+            name = _matching_name(text, list(names))
+            teams.add(names[name] if name is not None else (text if text in names.values() else None))
+        return teams.pop() if len(teams) == 1 else None
+
+    def _record_unlinked(self, sheet_name: str, failures: List[Any]) -> None:
+        """A record added this run that the last dry run still misses would otherwise be in no report list."""
+        if not self._created:
+            return
+        listed = {(g["sheet"], g["column"], str(g["value"])) for g in [*self._needs_create, *self._needs_human]}
+        for group in summarize_failures(failures, sys.maxsize)["groups"]:
+            if group["kind"] != "fk_not_found" or (sheet_name, group["column"], str(group["value"])) in listed:
+                continue
+            model = self._related_model(sheet_name, group["column"])
+            if (model, normalize_name(group["value"])) in self._created:
+                record = _fk_record(sheet_name, group, _pick_question(sheet_name, group))
+                self._needs_create.append({**record, "error": _UNLINKED})
+
+    def _create_fk_record(self, sheet_name: str, group: Dict[str, Any]) -> bool:
+        """Add the value as a new record. The cells are left as they are: they now name it."""
+        value = group["value"]
+        if (self._related_model(sheet_name, group["column"]), normalize_name(value)) in self._created:
+            return True
+        skipped = _fk_record(sheet_name, group, _pick_question(sheet_name, group))
+        new_record = self._new_record(sheet_name, group)
+        if new_record is None:
+            self._needs_create.append(skipped)
+            return False
+        model, data = new_record
+        error = self.orchestrator.create_record(model, data)
+        if error is not None:
+            self._needs_create.append({**skipped, "error": error})
+            return False
+        self._created[(model, normalize_name(value))] = str(value)
+        self.emit(
+            AgentEvent(
+                kind="record_created",
+                payload={"sheet": sheet_name, "column": group["column"], "model": model, "value": value},
+            )
+        )
+        return True
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
         column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])

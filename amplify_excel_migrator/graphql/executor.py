@@ -546,6 +546,10 @@ class QueryExecutor:
 
         return success_count, error_count, all_failed_records
 
+    def is_team_scoped(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> bool:
+        field_names = [field["name"] for field in parsed_model_structure["fields"]]
+        return detect_team_scope(self.schema, model_name, field_names) is not None
+
     def _team_scope_for(
         self, model_name: str, parsed_model_structure: Dict[str, Any], records: List[Dict]
     ) -> Optional[TeamScope]:
@@ -658,6 +662,26 @@ class QueryExecutor:
         structure = self.get_model_structure(model_name) or {}
         return any(field.get("name") == "deletedAt" for field in structure.get("fields") or [])
 
+    def build_model_lookup(
+        self, related_model: str, parsed_model_structure: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """`{name: id}` of one model's live records, None when there are none or they cannot be read."""
+        try:
+            primary_field, is_secondary_index, _ = self.get_primary_field_name(related_model, parsed_model_structure)
+            fields = ["id", primary_field, "deletedAt"] if self._is_soft_deletable(related_model) else None
+            records = self.get_records(related_model, primary_field, is_secondary_index, fields=fields)
+            records = [r for r in records or [] if not r.get("deletedAt")]
+            if not records:
+                return None
+            lookup = {
+                str(record.get(primary_field)): record.get("id") for record in records if record.get(primary_field)
+            }
+            logger.debug(f"  📦 Cached {len(lookup)} {related_model} records")
+            return {"lookup": lookup, "primary_field": primary_field}
+        except Exception as e:
+            logger.warning(f"  ⚠️  Could not pre-fetch {related_model}: {e}")
+            return None
+
     def build_foreign_key_lookups(self, df, parsed_model_structure: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         """
         Build a cache of foreign key lookups for all ID fields in the DataFrame.
@@ -694,26 +718,8 @@ class QueryExecutor:
             if related_model in fk_lookup_cache:
                 continue
 
-            try:
-                primary_field, is_secondary_index, _ = self.get_primary_field_name(
-                    related_model, parsed_model_structure
-                )
-                fields = ["id", primary_field, "deletedAt"] if self._is_soft_deletable(related_model) else None
-                records = self.get_records(related_model, primary_field, is_secondary_index, fields=fields)
-                records = [r for r in records or [] if not r.get("deletedAt")]
-
-                if records:
-                    lookup = {
-                        str(record.get(primary_field)): record.get("id")
-                        for record in records
-                        if record.get(primary_field)
-                    }
-                    fk_lookup_cache[related_model] = {
-                        "lookup": lookup,
-                        "primary_field": primary_field,
-                    }
-                    logger.debug(f"  📦 Cached {len(lookup)} {related_model} records")
-            except Exception as e:
-                logger.warning(f"  ⚠️  Could not pre-fetch {related_model}: {e}")
+            related = self.build_model_lookup(related_model, parsed_model_structure)
+            if related:
+                fk_lookup_cache[related_model] = related
 
         return fk_lookup_cache

@@ -207,6 +207,9 @@ class MockUploader:
         sheet_name: str,
         parsed_model_structure: Dict[str, Any],
     ):
+        # A single record is the pipeline adding a related record, not the sheet upload.
+        if len(records) == 1:
+            return 1, 0, []
         self.attempts += 1
         if self.attempts == 1 and records:
             n = min(self.fail_first, len(records))

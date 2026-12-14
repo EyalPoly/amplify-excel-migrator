@@ -193,11 +193,18 @@ calling the model. A foreign-key value the model cannot settle (it asked a human
 answer, or you rejected its mapping) is put to you as a pick among the closest records; you can also type another record's
 name (matched ignoring case and spacing; a name that matches nothing is asked once more, then skipped) or leave it blank
 to skip. Your pick is applied without a second approval, and the same value with the same candidates in another column
-is not asked again. A cell that lists several people (`Ran Golan , Naama Alon`, split on `,` `+` `&` `;` `/`, line breaks
+is not asked again. The pick also offers `Add '<value>' as a new <Model>` when that model needs only a name, plus, if it
+is team-scoped or requires a `groupId`, the one team shared by all the rows that refer to the value, in any column of that
+model (rows with different teams, or none, get no such choice). Only a value that resembles at least one existing record is
+asked about, so a name nothing resembles (or the first record of an empty model) is not offered. It is listed first when the model judged the value new and last otherwise, and you can also type it.
+Picking it creates the record in the backend right away, before the upload is reviewed, so it stays even if you then
+decline the upload; rows that spell the name differently only in capitals or spacing link to the same record. If the
+record cannot be created, or is created but the rows still do not link to it, the value is listed in `needs_create` with
+the `error`. A cell that lists several people (`Ran Golan , Naama Alon`, split on `,` `+` `&` `;` `/`, line breaks
 and `and`) skips the model and offers each person it names first, because a field holds one person. A cell of four or
 more words with no separator (`Chen Zur Omer Asiscovitch`) is searched for record names of two or three words, longest first. A skipped value
 stays in `needs_human` (or `needs_create` when the model wanted to create it) with its row count and the question asked;
-creating missing records is not done. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
+records that need more than a name are not created. For an enum field the model also sees how the sheet already spells the allowed values (up to 8 cells
 of that column that map to one, with their row counts), so `FB` next to many `FB sharks group` and `FB PM` rows can be read
 as the remaining value `FACEBOOK` (a one-word cell is also checked against the allowed values it could abbreviate,
 its letters appearing in order, that no other label in the column stands for, and the prompt names them); the answer must still be an allowed value, or the question goes to you. A column whose name
@@ -223,7 +230,9 @@ You see the same proposals in the same order either way, and an error from the m
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
 `--answer FIELD=VALUE` to script the answers a human would give, e.g. `--answer groupId=Sharks`).
 `--save-prompts FILE` saves each FK and value question as JSON lines; they hold real record names, so never commit them.
-`--work-ahead N` sets the number of background requests (default 1; with `--turn-delay` above 0 it is capped at 1) and `--review-batch N` sets the most mappings of one column reviewed in a single proposal (default 10; `1` proposes each on its own) and `--review-delay S` makes the scripted reviewer wait S seconds before each prompt, standing in for a person reading it, so the effect of working ahead shows in the `Waits` line. `--pick-first` answers each foreign-key pick with its first choice (a person named in the cell comes first) instead of declining, and the `human_answer` events record the `choices` offered.
+`--work-ahead N` sets the number of background requests (default 1; with `--turn-delay` above 0 it is capped at 1) and `--review-batch N` sets the most mappings of one column reviewed in a single proposal (default 10; `1` proposes each on its own) and `--review-delay S` makes the scripted reviewer wait S seconds before each prompt, standing in for a person reading it, so the effect of working ahead shows in the `Waits` line. `--pick-first` answers each foreign-key pick with its first choice (a person named in the cell comes first) instead of declining, and the `human_answer` events record the `choices` offered. For a value the model judged new, the first choice is
+`Add ... as a new <Model>`: the eval uploads through a mock, so nothing is written (those rows stay failing and are listed in
+`needs_create`) and the score counts the picks in `records_created`. In a real run the same pick creates the record.
 The score's `rows` block counts rows by outcome: `uploaded`, `failing` (distinct rows of the last dry run), `waiting_on_human` (questions asked and left unanswered, with their text) and `no_route` (groups the pipeline never asked); the last two may overlap when a row fails for two reasons.
 `scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to

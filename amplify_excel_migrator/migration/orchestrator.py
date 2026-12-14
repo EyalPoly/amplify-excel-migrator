@@ -6,10 +6,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
+from amplify_excel_migrator.graphql.team_scope import TEAM_FIELD
 from amplify_excel_migrator.migration.models import (
     FkLink,
     MigrationPlan,
     MigrationResult,
+    NewRecordShape,
     RecordFailure,
     SheetPlan,
     SheetResult,
@@ -37,6 +39,52 @@ class MigrationOrchestrator:
     def record_names(self, related_model: str) -> Dict[str, str]:
         """`{name: id}` of the related model as last looked up, empty when it never was."""
         return dict(self._record_names.get(related_model, {}))
+
+    def lookup_names(self, model: str) -> Dict[str, str]:
+        """Like `record_names`, but fetches a model no dry run has needed yet, such as the team of a
+        `group` column that was filled after the last one."""
+        names = self.record_names(model)
+        if names:
+            return names
+        try:
+            related = self.amplify_client.build_model_lookup(model, self._get_parsed_model_structure(model))
+        except Exception as e:
+            logger.warning(f"Could not look up {model} records: {e}")
+            return {}
+        return related["lookup"] if related else {}
+
+    def new_record_shape(self, model: str) -> Optional[NewRecordShape]:
+        """How to create `model` from a name, None when it needs more than that."""
+        try:
+            parsed = self._get_parsed_model_structure(model)
+            primary_field = self.amplify_client.get_primary_field_name(model, parsed)[0]
+            team_scoped = self.amplify_client.is_team_scoped(model, parsed)
+        except Exception as e:
+            logger.warning(f"Cannot create {model} records: {e}")
+            return None
+        if not primary_field:
+            return None
+
+        fillable = self.field_parser.metadata_fields | {primary_field, TEAM_FIELD}
+        if any(field.get("is_required") and field["name"] not in fillable for field in parsed["fields"]):
+            return None
+        team = next((field for field in parsed["fields"] if field["name"] == TEAM_FIELD), None)
+        # A team-scoped upload needs the team even where the schema leaves groupId optional.
+        if not team_scoped and not (team and team.get("is_required")):
+            return NewRecordShape(primary_field, None)
+        return NewRecordShape(primary_field, team.get("related_model", "Group")) if team else None
+
+    def create_record(self, model: str, data: Dict[str, Any]) -> Optional[str]:
+        """Create one record the way sheet rows are uploaded; returns the error if it failed."""
+        try:
+            parsed = self._get_parsed_model_structure(model)
+            _, _, failed = self.batch_uploader.upload_records([data], model, parsed)
+        except Exception as e:
+            return str(e)
+        if failed:
+            return str(failed[0]["error"])
+        self.amplify_client.forget_records(model)
+        return None
 
     def set_sheets(self, sheets: Dict[str, pd.DataFrame]) -> None:
         """Re-target the engine at in-memory frames (requires an InMemoryExcelReader)."""

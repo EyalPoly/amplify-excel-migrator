@@ -58,6 +58,9 @@ class AmplifyClient:
     def build_foreign_key_lookups(self, df, parsed_model_structure: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         return self._executor.build_foreign_key_lookups(df, parsed_model_structure)
 
+    def build_model_lookup(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        return self._executor.build_model_lookup(model_name, parsed_model_structure)
+
     def get_model_records(self, model_name: str, field_parser) -> tuple[List[Dict], str]:
         raw_structure = self.get_model_structure(model_name)
         parsed_structure = field_parser.parse_model_structure(raw_structure)
@@ -81,6 +84,13 @@ class AmplifyClient:
         records = self._executor.get_records(model_name, primary_field, is_secondary_index, fields=fields)
 
         return records or [], primary_field
+
+    def is_team_scoped(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> bool:
+        return self._executor.is_team_scoped(model_name, parsed_model_structure)
+
+    def forget_records(self, model_name: str) -> None:
+        """Drop the cached records of a model so the next lookup refetches them."""
+        self._executor.records_cache.pop(model_name, None)
 
     def call_mutation(
         self,

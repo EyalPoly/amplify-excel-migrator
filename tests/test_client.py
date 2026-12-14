@@ -361,3 +361,59 @@ def test_amplify_client_forwards_enable_duplicate_check():
 
     client = AmplifyClient(api_endpoint="https://example.com/graphql", enable_duplicate_check=False)
     assert client._executor.enable_duplicate_check is False
+
+
+def test_forget_records_drops_only_that_model():
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    client._executor.records_cache.update({"Reporter": [{"id": "r-1"}], "Group": [{"id": "g-1"}]})
+
+    client.forget_records("Reporter")
+    client.forget_records("NeverFetched")
+
+    assert client._executor.records_cache == {"Group": [{"id": "g-1"}]}
+
+
+def test_build_model_lookup_maps_live_records_by_name():
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    records = [{"id": "g-1", "name": "Dolphins"}, {"id": "g-2", "name": "Gone", "deletedAt": "2026-01-01"}]
+    client._executor.get_primary_field_name = MagicMock(return_value=("name", True, "String"))
+    client._executor._is_soft_deletable = MagicMock(return_value=True)
+    client._executor.get_records = MagicMock(return_value=records)
+
+    assert client.build_model_lookup("Group", {"fields": []}) == {
+        "lookup": {"Dolphins": "g-1"},
+        "primary_field": "name",
+    }
+    client._executor.get_records.assert_called_once_with("Group", "name", True, fields=["id", "name", "deletedAt"])
+
+
+def test_build_model_lookup_is_none_when_the_records_cannot_be_read():
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    client._executor.get_primary_field_name = MagicMock(side_effect=ValueError("boom"))
+
+    assert client.build_model_lookup("Group", {"fields": []}) is None
+
+
+@pytest.mark.parametrize(
+    "mutation_args, field_names, scoped",
+    [
+        ({"teamSlug": "String!"}, ["name"], True),
+        (None, ["name", "groupId", "editorGroups"], True),
+        (None, ["name", "groupId"], False),
+    ],
+    ids=["submit mutation", "editor groups", "plain"],
+)
+def test_is_team_scoped_follows_the_upload_rules(mutation_args, field_names, scoped):
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    client._executor.schema.get_mutation_args = MagicMock(return_value=mutation_args)
+
+    structure = {"fields": [{"name": name} for name in field_names]}
+    assert client.is_team_scoped("Reporter", structure) is scoped

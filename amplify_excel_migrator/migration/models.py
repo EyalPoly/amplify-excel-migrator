@@ -73,3 +73,11 @@ class MigrationResult:
 
     def all_failures(self) -> List[RecordFailure]:
         return [failure for sheet in self.sheets for failure in sheet.failures]
+
+
+@dataclass(frozen=True)
+class NewRecordShape:
+    """What a related model needs to create a record from a name alone."""
+
+    primary_field: str
+    team_model: Optional[str]
