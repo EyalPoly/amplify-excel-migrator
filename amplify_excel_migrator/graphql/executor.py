@@ -546,6 +546,10 @@ class QueryExecutor:
 
         return success_count, error_count, all_failed_records
 
+    def is_team_scoped(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> bool:
+        field_names = [field["name"] for field in parsed_model_structure["fields"]]
+        return detect_team_scope(self.schema, model_name, field_names) is not None
+
     def _team_scope_for(
         self, model_name: str, parsed_model_structure: Dict[str, Any], records: List[Dict]
     ) -> Optional[TeamScope]:

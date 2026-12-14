@@ -58,6 +58,7 @@ class MigrationOrchestrator:
         try:
             parsed = self._get_parsed_model_structure(model)
             primary_field = self.amplify_client.get_primary_field_name(model, parsed)[0]
+            team_scoped = self.amplify_client.is_team_scoped(model, parsed)
         except Exception as e:
             logger.warning(f"Cannot create {model} records: {e}")
             return None
@@ -65,11 +66,13 @@ class MigrationOrchestrator:
             return None
 
         fillable = self.field_parser.metadata_fields | {primary_field, TEAM_FIELD}
-        required = {field["name"]: field for field in parsed["fields"] if field.get("is_required")}
-        if required.keys() - fillable:
+        if any(field.get("is_required") and field["name"] not in fillable for field in parsed["fields"]):
             return None
-        team = required.get(TEAM_FIELD)
-        return NewRecordShape(primary_field, team.get("related_model", "Group") if team else None)
+        team = next((field for field in parsed["fields"] if field["name"] == TEAM_FIELD), None)
+        # A team-scoped upload needs the team even where the schema leaves groupId optional.
+        if not team_scoped and not (team and team.get("is_required")):
+            return NewRecordShape(primary_field, None)
+        return NewRecordShape(primary_field, team.get("related_model", "Group")) if team else None
 
     def create_record(self, model: str, data: Dict[str, Any]) -> Optional[str]:
         """Create one record the way sheet rows are uploaded; returns the error if it failed."""

@@ -398,3 +398,22 @@ def test_build_model_lookup_is_none_when_the_records_cannot_be_read():
     client._executor.get_primary_field_name = MagicMock(side_effect=ValueError("boom"))
 
     assert client.build_model_lookup("Group", {"fields": []}) is None
+
+
+@pytest.mark.parametrize(
+    "mutation_args, field_names, scoped",
+    [
+        ({"teamSlug": "String!"}, ["name"], True),
+        (None, ["name", "groupId", "editorGroups"], True),
+        (None, ["name", "groupId"], False),
+    ],
+    ids=["submit mutation", "editor groups", "plain"],
+)
+def test_is_team_scoped_follows_the_upload_rules(mutation_args, field_names, scoped):
+    from amplify_excel_migrator.client import AmplifyClient
+
+    client = AmplifyClient(api_endpoint="https://example.com/graphql")
+    client._executor.schema.get_mutation_args = MagicMock(return_value=mutation_args)
+
+    structure = {"fields": [{"name": name} for name in field_names]}
+    assert client.is_team_scoped("Reporter", structure) is scoped

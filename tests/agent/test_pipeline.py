@@ -2397,3 +2397,96 @@ def test_a_new_run_forgets_the_records_the_last_one_added():
     pipe.run()
 
     assert pipe._created == {}
+
+
+@pytest.mark.parametrize(
+    "df",
+    [
+        pd.DataFrame(
+            {
+                "reporterId": ["New Person", "Arik"],
+                "photographerId": ["Arik", "New Person"],
+                "groupId": ["g-1", "g-2"],
+                "count": [1, 1],
+            }
+        ),
+        _team_frame(teams=("g-1", "g-2"), reporters=("New Person", "new person")),
+    ],
+    ids=["another column of the same model", "another spelling"],
+)
+def test_no_add_as_new_when_another_referring_row_is_in_another_team(df):
+    _, _, orch, approval, _ = _add_as_new(
+        df=df, team_model="Group", names=TEAMS, answers=[""], schema_provider=_one_reporter_model
+    )
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik"]]
+    assert orch.created == []
+
+
+def test_no_add_as_new_when_another_sheet_refers_from_another_team():
+    failures = [_fk_failure("reporter", "New Person", DROR_AND_ARIK)]
+    orch = FakeOrchestrator(
+        [_plan("Observation", failures), _plan("Observation", [])],
+        names=TEAMS,
+        shapes={"Reporter": NewRecordShape("name", "Group")},
+    )
+    approval = AnsweringHandler(answers=[""])
+    pipe, wb, _ = _pick_pipeline(_team_frame(teams=("g-1", "g-1")), failures, approval, [CREATE], orch=orch)
+    wb.sheets()["Sighting"] = _team_frame(teams=("g-2", "g-2"))
+
+    pipe._resolve_failures()
+
+    assert approval.seen_choices == [["Dror Gilat", "Arik"]]
+
+
+def _run_with_rows_still_failing(failures, answers, verdicts, schema_provider=_fk_schema_provider):
+    """Every dry run returns the same failures, as when the lookup never returns the new record."""
+    orch = FakeOrchestrator([_plan("Observation", failures)], shapes={"Reporter": NewRecordShape("name", None)})
+    pipe, _, _ = _pick_pipeline(
+        pd.DataFrame({"reporterId": ["New Person"], "photographerId": ["New Person"], "count": [1]}),
+        failures,
+        AnsweringHandler(answers=list(answers)),
+        list(verdicts),
+        orch=orch,
+        schema_provider=schema_provider,
+    )
+    return pipe.run(), orch
+
+
+def test_a_created_record_the_rows_still_miss_is_reported():
+    failures = [_fk_failure("reporter", "New Person", DROR_AND_ARIK)]
+
+    report, orch = _run_with_rows_still_failing(failures, [ADD_REPORTER], [CREATE])
+
+    assert len(orch.created) == 1
+    (entry,) = report.needs_create
+    assert (entry["sheet"], entry["column"], entry["value"], entry["rows"]) == (
+        "Observation",
+        "reporter",
+        "New Person",
+        1,
+    )
+    assert "was added" in entry["error"]
+
+
+def test_every_column_that_still_misses_a_created_record_is_reported_once():
+    failures = [_fk_failure(column, "New Person", DROR_AND_ARIK) for column in ("reporter", "photographer")]
+
+    report, _ = _run_with_rows_still_failing(failures, [ADD_REPORTER], [CREATE, CREATE], _one_reporter_model)
+
+    assert [entry["column"] for entry in report.needs_create] == ["reporter", "photographer"]
+
+
+def test_a_column_left_blank_is_not_reported_twice():
+    other = [{"name": "Nadav", "id": "id-3", "score": 0.5}]
+    failures = [
+        _fk_failure("reporter", "New Person", DROR_AND_ARIK),
+        _fk_failure("photographer", "New Person", other),
+    ]
+
+    report, _ = _run_with_rows_still_failing(failures, [ADD_REPORTER, ""], [CREATE, CREATE], _one_reporter_model)
+
+    assert sorted((entry["column"], "error" in entry) for entry in report.needs_create) == [
+        ("photographer", False),
+        ("reporter", True),
+    ]

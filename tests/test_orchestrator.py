@@ -422,6 +422,7 @@ class TestNewRecordShape:
     def reporter_model(self, mock_amplify_client, mock_field_parser):
         mock_field_parser.metadata_fields = FieldParser().metadata_fields
         mock_amplify_client.get_primary_field_name.return_value = ("name", False, "String")
+        mock_amplify_client.is_team_scoped.return_value = False
 
     def _shape(self, orchestrator, mock_field_parser, *fields):
         mock_field_parser.parse_model_structure.return_value = {"name": "Reporter", "fields": list(fields)}
@@ -450,6 +451,22 @@ class TestNewRecordShape:
         shape = self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("groupId", required=False))
 
         assert shape == NewRecordShape("name", None)
+
+    def test_new_record_shape_needs_the_team_of_a_team_scoped_model_even_when_the_group_is_optional(
+        self, orchestrator, mock_amplify_client, mock_field_parser
+    ):
+        mock_amplify_client.is_team_scoped.return_value = True
+
+        shape = self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("groupId", required=False))
+
+        assert shape == NewRecordShape("name", "Group")
+
+    def test_new_record_shape_is_none_for_a_team_scoped_model_with_no_group_field(
+        self, orchestrator, mock_amplify_client, mock_field_parser
+    ):
+        mock_amplify_client.is_team_scoped.return_value = True
+
+        assert self._shape(orchestrator, mock_field_parser, _scalar("name")) is None
 
     def test_new_record_shape_is_none_when_another_field_is_required(self, orchestrator, mock_field_parser):
         assert self._shape(orchestrator, mock_field_parser, _scalar("name"), _scalar("phone")) is None

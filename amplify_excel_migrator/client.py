@@ -85,6 +85,9 @@ class AmplifyClient:
 
         return records or [], primary_field
 
+    def is_team_scoped(self, model_name: str, parsed_model_structure: Dict[str, Any]) -> bool:
+        return self._executor.is_team_scoped(model_name, parsed_model_structure)
+
     def forget_records(self, model_name: str) -> None:
         """Drop the cached records of a model so the next lookup refetches them."""
         self._executor.records_cache.pop(model_name, None)
