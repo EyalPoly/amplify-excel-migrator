@@ -218,6 +218,13 @@ The model gives no explanation or confidence with a proposal, which keeps its an
 Each answer is capped at 600 output tokens (at least 4000 on `ClaudeProvider`, whose thinking counts against the cap). A cut-off
 answer is asked again once, from scratch, and each cut-off is logged as a warning. If your model needs more, such as a thinking model, pass `max_tokens` to the
 resolvers, or `--max-tokens` to `eval_pipeline.py`.
+A column can also go to a field inside a list custom type (`Length (cm)` to `individualGroups.length`, renamed to
+`length`, or to the dotted name when the sheet already uses dotted columns for that type). A dash in such a column splits
+the row into groups, as in `migrate`. `editorGroups`, `reviewStatus`, `deletedAt`, `deletedBy`, `lastEditedBy` and
+`lastEditedAt` are never offered as rename targets. After the renames of a sheet are reviewed, every column still
+unplaced (the model found no field, the field was taken, or you rejected the rename) is asked about: pick one of the
+free fields, or leave it blank to leave the column out (a column that already matches a field by name keeps it). Text
+that names no field is asked once more, then skipped.
 Unresolved items — new entities to create in Amplify, ambiguous FKs, required fields and values still without
 an answer, and unmapped headers — are reported for a follow-up.
 A foreign-key value that differs from one record only in capitals, spacing or invisible characters never reaches the model: it is

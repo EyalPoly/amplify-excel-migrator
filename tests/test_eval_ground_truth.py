@@ -66,11 +66,12 @@ def test_real_fixture_grades_the_media_swap_both_ways():
     real = load_ground_truth(str(FIXTURE))
     assert real.judge("Observation", "Media", "mediaPlatfrom")[0] == "approved"
     assert real.judge("Observation", "Media", "mediaSourceId")[0] == "rejected"
-    assert real.judge("Observation", "Documentation", "mediaSourceId")[0] == "approved"
+    assert real.judge("Observation", "Documentation", "mediaSourceId")[0] == "rejected"
     assert real.judge("Observation", "Documentation", "mediaPlatfrom")[0] == "rejected"
 
 
 def test_real_fixture_rejects_the_length_distance_trap():
     real = load_ground_truth(str(FIXTURE))
     assert real.judge("Observation", "Length (cm)", "distance")[0] == "rejected"
+    assert real.judge("Observation", "Length (cm)", "length")[0] == "approved"
     assert real.judge("Observation", "Distance [m]", "distance")[0] == "approved"

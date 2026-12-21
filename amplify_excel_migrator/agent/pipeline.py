@@ -1,6 +1,7 @@
 """Deterministic driver: reconcile headers, then resolve FK and missing-required failures via
 single-shot LLM resolvers, with a human approving every proposal. No agentic loop."""
 
+import re
 import sys
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -23,7 +24,8 @@ from amplify_excel_migrator.agent.timing import TimingRecorder
 from amplify_excel_migrator.agent.work_ahead import DEFAULT_WORK_AHEAD, WorkAhead
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.data.transformer import DataTransformer, normalize_name
-from amplify_excel_migrator.graphql.team_scope import TEAM_FIELD
+from amplify_excel_migrator.graphql.executor import STATUS_FIELDS
+from amplify_excel_migrator.graphql.team_scope import EDITOR_GROUPS_FIELD, TEAM_FIELD
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
 from amplify_excel_migrator.schema import FieldParser
 
@@ -47,6 +49,10 @@ def fk_workbook_column(df: Any, group_column: str, bad_value: Any) -> Optional[s
     return None
 
 
+# Never a rename target: a spreadsheet cell written there would set a record's access or delete state.
+_SYSTEM_FIELDS = frozenset({EDITOR_GROUPS_FIELD, *STATUS_FIELDS, "deletedBy", "lastEditedBy", "lastEditedAt"})
+
+
 def unmatched_headers(
     columns: List[str], fields: List[Dict[str, Any]], sub_fields: Optional[Dict[str, List[str]]] = None
 ) -> Tuple[List[str], List[str]]:
@@ -63,7 +69,14 @@ def unmatched_headers(
     id_field_by_stripped = {
         f["name"][:-2]: f["name"] for f in fields if f.get("is_id") and f["name"].endswith("Id") and len(f["name"]) > 2
     }
-    sub_field_names = {name for names in (sub_fields or {}).values() for name in names}
+    camel_columns = [DataTransformer.to_camel_case(str(col)) for col in columns]
+    # Once a custom type has dotted columns, the transformer ignores its bare ones.
+    sub_field_names = {
+        name
+        for parent, names in (sub_fields or {}).items()
+        if not any(col.startswith(f"{parent}.") for col in camel_columns)
+        for name in names
+    }
     dotted_columns = {f"{parent}.{name}" for parent, names in (sub_fields or {}).items() for name in names}
 
     covered_field_names: set = set()
@@ -78,8 +91,48 @@ def unmatched_headers(
             continue
         else:
             unmatched.append(col)
-    uncovered = [f["name"] for f in fields if f["name"] not in covered_field_names and not f.get("is_custom_type")]
+    uncovered = [
+        f["name"]
+        for f in fields
+        if f["name"] not in covered_field_names and f["name"] not in _SYSTEM_FIELDS and not f.get("is_custom_type")
+    ]
     return unmatched, uncovered
+
+
+def sub_field_targets(
+    columns: List[str], fields: List[Dict[str, Any]], sub_fields: Dict[str, List[Dict[str, Any]]]
+) -> List[Dict[str, Any]]:
+    """The sub-fields of list custom types that no column feeds yet, as rename targets.
+
+    A dash in such a column splits the row into groups. A name the top level also has (`count`, or `reporter`
+    beside `reporterId`) would feed both, so it is offered only dotted."""
+    camel_columns = {DataTransformer.to_camel_case(str(col)) for col in columns}
+    taken = {f["name"] for f in fields}
+    taken |= {f["name"][:-2] for f in fields if f.get("is_id") and f["name"].endswith("Id")}
+
+    targets: Dict[str, Dict[str, Any]] = {}
+    for parent in fields:
+        if not (parent.get("is_custom_type") and parent.get("is_list")):
+            continue
+        prefix = f"{parent['name']}."
+        dotted = any(col.startswith(prefix) for col in camel_columns)
+        for sub in sub_fields.get(parent["name"], []):
+            if sub.get("is_custom_type") or sub.get("is_id"):
+                continue
+            name = prefix + sub["name"] if dotted else sub["name"]
+            if name in camel_columns or (not dotted and name in taken):
+                continue
+            targets.setdefault(name, {"name": name, "type": sub.get("type"), "required": sub.get("is_required", False)})
+    return list(targets.values())
+
+
+HEADER_QUESTION = re.compile(r"^Sheet '(.*?)': which field is column '(.*?)'\? ")
+
+
+def header_question(sheet_name: str, header: str, samples: List[Any], kept_as: Optional[str] = None) -> str:
+    values = f"Sample values: {', '.join(str(v) for v in samples)}. " if samples else ""
+    blank = f"keep it as '{kept_as}'" if kept_as else "leave it out"
+    return f"Sheet '{sheet_name}': which field is column '{header}'? {values}Leave blank to {blank}."
 
 
 def mismatched_columns(
@@ -379,10 +432,9 @@ class PreparationPipeline:
         unresolved: List[Dict[str, Any]] = []
         for sheet_name, df in self.workbook.sheets().items():
             fields = self._fields_for(sheet_name)
-            sub_fields = {
-                f["name"]: [sf["name"] for sf in self._fields_for(f["type"])] for f in fields if f.get("is_custom_type")
-            }
-            headers, uncovered = unmatched_headers(list(df.columns), fields, sub_fields)
+            sub_fields = {f["name"]: self._fields_for(f["type"]) for f in fields if f.get("is_custom_type")}
+            sub_names = {name: [sub["name"] for sub in subs] for name, subs in sub_fields.items()}
+            headers, uncovered = unmatched_headers(list(df.columns), fields, sub_names)
             mismatched = mismatched_columns(df, fields, self._field_parser)
             for column, matched_field in mismatched.items():
                 headers.append(column)
@@ -394,6 +446,8 @@ class PreparationPipeline:
                 for f in fields
                 if f["name"] in uncovered
             ]
+            sub_targets = sub_field_targets(list(df.columns), fields, sub_fields)
+            candidate_fields += sub_targets
             samples = {h: [v for v in df[h].dropna().unique().tolist()[:5]] for h in headers}
             mappings = self.header_resolver.resolve(
                 sheet_name,
@@ -415,13 +469,15 @@ class PreparationPipeline:
             # A mismatched column's own field is no target for another column: that column would still
             # be feeding it.
             rename_targets = set(uncovered) - set(mismatched.values())
+            rename_targets |= {target["name"] for target in sub_targets}
             seen_targets: set = set()
             valid: List[ColumnRename] = []
+            leftovers: List[str] = []
             for m in mappings:
                 if m.header in mismatched and m.field in (None, mismatched[m.header]):
                     continue
                 if m.field is None or m.field not in rename_targets or m.field in seen_targets:
-                    unresolved.append({"sheet": sheet_name, "header": m.header, "samples": samples.get(m.header, [])})
+                    leftovers.append(m.header)
                     continue
                 seen_targets.add(m.field)
                 valid.append(
@@ -434,6 +490,7 @@ class PreparationPipeline:
                     )
                 )
 
+            rejected: Dict[str, str] = {}
             if valid:
                 proposal = ColumnRenameProposal(
                     summary=f"Reconcile {len(valid)} header(s) in {sheet_name}", renames=valid
@@ -449,7 +506,57 @@ class PreparationPipeline:
                 for rn in valid:
                     if result.is_approved(rn.id):
                         self.workbook.rename_column(rn.sheet_name, rn.current_name, rn.new_name)
+                    else:
+                        leftovers.append(rn.current_name)
+                        rejected[rn.current_name] = rn.new_name
+
+            targets = [c["name"] for c in candidate_fields]
+            for header in sorted(leftovers, key=headers.index):
+                choices = self._free_targets(sheet_name, targets, mismatched, rejected.get(header))
+                if not self._ask_header(sheet_name, header, choices, samples[header], mismatched.get(header)):
+                    if header not in mismatched:
+                        unresolved.append({"sheet": sheet_name, "header": header, "samples": samples[header]})
         return unresolved
+
+    def _free_targets(
+        self, sheet_name: str, targets: List[str], mismatched: Dict[str, str], rejected: Optional[str]
+    ) -> List[str]:
+        columns = set(self.workbook.sheets()[sheet_name].columns)
+        # A mismatched column still under its own name goes on feeding its field.
+        held = {field_name for column, field_name in mismatched.items() if column in columns}
+        return [t for t in targets if t not in columns and t not in held and t != rejected]
+
+    def _ask_header(
+        self, sheet_name: str, header: str, choices: List[str], samples: List[Any], kept_as: Optional[str]
+    ) -> bool:
+        """Ask which field a column the review left unplaced goes into; False when it stays as it is."""
+        if not choices:
+            return False
+        question = header_question(sheet_name, header, samples, kept_as)
+        asked = question
+        for _ in range(2):
+            with self._span("approval"):
+                answer = self.approval.answer(asked, choices=choices).strip()
+            self.emit(
+                AgentEvent(
+                    kind="human_answer",
+                    payload={
+                        "sheet": sheet_name,
+                        "column": header,
+                        "question": asked,
+                        "answer": answer,
+                        "choices": choices,
+                    },
+                )
+            )
+            if not answer:
+                break
+            name = _matching_name(answer, choices)
+            if name is not None:
+                self.workbook.rename_column(sheet_name, header, name)
+                return True
+            asked = f"No field is named {answer!r}. {question}"
+        return False
 
     def _resolve_failures(self) -> None:
         attempted_fk: set = set()
