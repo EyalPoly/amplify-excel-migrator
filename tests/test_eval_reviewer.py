@@ -8,9 +8,16 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from eval_agent_trajectory import DiscerningReviewer, GroundTruth, parse_answers  # noqa: E402
+from eval_agent_trajectory import (  # noqa: E402
+    DiscerningReviewer,
+    GroundTruth,
+    build_fk_fields,
+    is_spelling_variant,
+    parse_answers,
+)
 from eval_pipeline import score  # noqa: E402
 
+from amplify_excel_migrator.agent.models import ValueMapping, ValueMappingProposal  # noqa: E402
 from amplify_excel_migrator.agent.pipeline import PipelineReport, header_question  # noqa: E402
 
 
@@ -151,3 +158,86 @@ def test_an_answered_header_counts_as_an_approved_rename():
     reviewer.answer(header_question("Observation", "Remark", []), choices=["notes"])
 
     assert [(e["kind"], e.get("decision")) for e in reviewer.log] == [("rename", "approved"), ("answer", None)]
+
+
+def _mapping(column, from_value, to_value, id_="m1"):
+    return ValueMapping(id_, "Observation", column, from_value, to_value, "", 1)
+
+
+def _fk_reviewer():
+    return DiscerningReviewer({}, GroundTruth({}), fk_fields={"reporter", "site"})
+
+
+@pytest.mark.parametrize(
+    "written, record, expected",
+    [
+        ("Eliran Luski", "Eliran Lusky", True),
+        ("Reem Neri", "Re'em Neri", True),
+        ("Kobi Twina.", "Kobi Twina", True),
+        ("Eliran Luski", "ELIRAN  LUSKY", True),
+        ("Dana Levi", "Dana Levi, Noa Bar", False),
+        ("Dana Levi", "Noa Bar", False),
+        ("Dana", "", False),
+    ],
+)
+def test_a_name_change_is_judged_by_resemblance(written, record, expected):
+    assert is_spelling_variant(written, record) is expected
+
+
+def test_a_foreign_key_mapping_that_is_not_a_spelling_variant_is_rejected():
+    reviewer = _fk_reviewer()
+    proposal = ValueMappingProposal(
+        summary="",
+        mappings=[
+            _mapping("Reporter", "Eliran Luski", "Eliran Lusky", "ok"),
+            _mapping("Reporter", "Dana Levi", "Dana Levi, Noa Bar", "joint"),
+        ],
+    )
+
+    result = reviewer.review_value_mappings(proposal)
+
+    assert (result.approved_ids, result.rejected_ids) == (["ok"], ["joint"])
+    assert "not a spelling variant" in reviewer.log[-1]["reason"]
+
+
+def test_only_foreign_key_columns_are_judged_by_resemblance():
+    proposal = ValueMappingProposal(summary="", mappings=[_mapping("distance", "100+", "100", "num")])
+
+    assert _fk_reviewer().review_value_mappings(proposal).approved_ids == ["num"]
+
+
+def test_a_mapping_to_nothing_is_still_rejected_for_a_foreign_key():
+    proposal = ValueMappingProposal(summary="", mappings=[_mapping("Site", "Bar", "", "empty")])
+
+    assert _fk_reviewer().review_value_mappings(proposal).rejected_ids == ["empty"]
+
+
+class _Parser:
+    def __init__(self, fields):
+        self._fields = fields
+
+    def parse_model_structure(self, _):
+        return {"fields": self._fields}
+
+
+class _Client:
+    def get_model_structure(self, model):
+        return {}
+
+
+def test_foreign_key_columns_are_the_id_fields_without_their_suffix():
+    fields = [
+        {"name": "reporterId", "is_id": True},
+        {"name": "owner", "is_id": True},
+        {"name": "notes", "is_id": False},
+    ]
+
+    assert build_fk_fields(_Client(), _Parser(fields), "Observation") == {"reporter", "owner"}
+
+
+def test_no_foreign_key_columns_when_the_schema_cannot_be_read():
+    class Broken:
+        def get_model_structure(self, model):
+            raise RuntimeError("down")
+
+    assert build_fk_fields(Broken(), _Parser([]), "Observation") == set()

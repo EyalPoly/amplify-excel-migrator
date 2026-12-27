@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import time
+from difflib import SequenceMatcher
 from getpass import getpass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -39,6 +40,7 @@ from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import ConfigManager
 from amplify_excel_migrator.data import DataTransformer, InMemoryExcelReader
+from amplify_excel_migrator.data.transformer import normalize_name
 from amplify_excel_migrator.migration import MigrationOrchestrator
 from amplify_excel_migrator.schema import FieldParser
 
@@ -99,6 +101,14 @@ def parse_answers(pairs: Optional[List[str]]) -> Dict[str, str]:
     return answers
 
 
+# Spelling slips in the sample data score 0.89 and up; a record that adds another person's name, 0.65.
+SPELLING_VARIANT_MIN_RATIO = 0.85
+
+
+def is_spelling_variant(written: Any, record: Any) -> bool:
+    return SequenceMatcher(None, normalize_name(written), normalize_name(record)).ratio() >= SPELLING_VARIANT_MIN_RATIO
+
+
 class DiscerningReviewer:
     """Approves proposals that look correct, rejects the rest, logging every decision.
 
@@ -106,7 +116,8 @@ class DiscerningReviewer:
       header. An uncovered header is rejected and counted as `unknown`, which biases the score
       low rather than high.
     - value changes: for enum fields, approved only if the value is a valid enum
-      member; otherwise approved when non-empty. Invalid enum values are rejected,
+      member; for a foreign-key column, only if the record is a spelling variant of what the cell says (a
+      different name needs a person); otherwise approved when non-empty. Invalid enum values are rejected,
       which exercises the agent's re-propose loop.
     - upload: approves every ready sheet so the mock uploader runs.
     - questions: answered from the `answers` argument by the field quoted in the question; anything unscripted
@@ -119,8 +130,10 @@ class DiscerningReviewer:
         ground_truth: GroundTruth,
         answers: Optional[Dict[str, str]] = None,
         pick_first: bool = False,
+        fk_fields: Optional[Set[str]] = None,
     ):
         self.field_enum_values = field_enum_values
+        self.fk_fields = fk_fields or set()
         self.ground_truth = ground_truth
         self.answers = answers or {}
         self.pick_first = pick_first
@@ -157,7 +170,7 @@ class DiscerningReviewer:
     def review_value_mappings(self, proposal) -> ApprovalResult:
         approved, rejected = [], []
         for m in proposal.mappings:
-            ok, reason = self._judge_change(m.column, m.to_value)
+            ok, reason = self._judge_mapping(m)
             (approved if ok else rejected).append(m.id)
             self.log.append(
                 {
@@ -199,6 +212,13 @@ class DiscerningReviewer:
             }
         )
         return expected
+
+    def _judge_mapping(self, mapping: Any):
+        if DataTransformer.to_camel_case(mapping.column) in self.fk_fields and mapping.to_value not in (None, ""):
+            if is_spelling_variant(mapping.from_value, mapping.to_value):
+                return True, "spelling variant of the cell"
+            return False, f"'{mapping.to_value}' is not a spelling variant of '{mapping.from_value}'"
+        return self._judge_change(mapping.column, mapping.to_value)
 
     def _judge_change(self, column: str, value: Any):
         allowed = self.field_enum_values.get(column)
@@ -263,6 +283,17 @@ def build_schema_provider(client: AmplifyClient, field_parser: FieldParser):
         }
 
     return schema_provider, enums
+
+
+def build_fk_fields(client: AmplifyClient, field_parser: FieldParser, model: str) -> Set[str]:
+    """The names a foreign-key column can go by: `reporter` for `reporterId`."""
+    try:
+        parsed = field_parser.parse_model_structure(client.get_model_structure(model))
+    except Exception:
+        return set()
+    return {
+        f["name"][:-2] if f["name"].endswith("Id") else f["name"] for f in parsed.get("fields", []) if f.get("is_id")
+    }
 
 
 def build_field_enum_values(
@@ -480,7 +511,9 @@ def main() -> None:
         provider = _PacedProvider(provider, args.turn_delay)
 
     events: List[Dict[str, Any]] = []
-    reviewer = DiscerningReviewer(field_enum_values, ground_truth)
+    reviewer = DiscerningReviewer(
+        field_enum_values, ground_truth, fk_fields=build_fk_fields(client, field_parser, args.sheet_as)
+    )
     session = AgentSession(
         provider=provider,
         orchestrator=orchestrator,

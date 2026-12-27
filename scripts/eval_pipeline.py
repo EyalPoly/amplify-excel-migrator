@@ -40,6 +40,7 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     MockUploader,
     _PacedProvider,
     build_field_enum_values,
+    build_fk_fields,
     build_provider,
     build_schema_provider,
     load_ground_truth,
@@ -313,7 +314,13 @@ def main() -> None:
 
     max_tokens = args.max_tokens or RESOLVER_MAX_TOKENS
     events: List[Dict[str, Any]] = []
-    reviewer: Any = DiscerningReviewer(field_enum_values, ground_truth, answers=answers, pick_first=args.pick_first)
+    reviewer: Any = DiscerningReviewer(
+        field_enum_values,
+        ground_truth,
+        answers=answers,
+        pick_first=args.pick_first,
+        fk_fields=build_fk_fields(client, field_parser, args.sheet_as),
+    )
     if args.review_delay > 0:
         reviewer = DelayedReviewer(reviewer, args.review_delay)
     pipeline = PreparationPipeline(
