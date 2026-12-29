@@ -231,7 +231,7 @@ A foreign-key value that differs from one record only in capitals, spacing or in
 linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed (the conversational agent emits the same event).
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
-While you review a proposal, the model answers the next foreign-key and value questions in the background (`PreparationPipeline(work_ahead=N)`: the number of background requests; `0` asks each question only when it is reached, and the default is 1).
+In each round the foreign-key questions come last. While you review a proposal, the model answers the next foreign-key and value questions in the background (`PreparationPipeline(work_ahead=N)`: the number of background requests; `0` asks each question only when it is reached, and the default is 1).
 You see the same proposals in the same order either way, and an error from the model server appears at the question it belongs to. More than 1 helps only if the server answers requests in parallel
 (`OLLAMA_NUM_PARALLEL` on Ollama); otherwise the extra requests queue. On the test GPU 4 parallel requests were only 1.24x faster than one, so the default stays 1.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
@@ -252,6 +252,40 @@ to the output JSON under `timing`: total wall-clock split into time waiting on t
 and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
 `final_build_plan`, `upload`), LLM call latency (total, mean, p50, p95, max, slowest calls; the total can exceed the run time when calls overlap, and only the main thread's own time is split, so background calls are never subtracted), token counts, re-asks (a second attempt after the model returned no valid tool call, with the reason for each) and failed calls. Each stage with model calls also shows how many and their mean answer length, and a `Waits` line shows what a person reviewing would have waited: time to the first prompt, and the total and longest gap between prompts. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
+
+#### Jebadiah foreign-key resolver (optional)
+
+`JebadiahFkResolver` decides unmatched foreign-key values with a local
+[Jebadiah 4B](https://huggingface.co/frontier-infra/jebadiah-4b-v2-GGUF) model instead of the pipeline's main model.
+For each of the 3 closest records it asks one yes/no question, "same person or place?", and reads the probability of
+"yes" from the answer. The best record at 0.5 or above is proposed as a mapping; if none reaches it, the value is
+treated as new. You still approve every mapping and every new record. If Ollama fails during a run, the value is put
+to you as usual.
+
+```bash
+ollama pull hf.co/frontier-infra/jebadiah-4b-v2-GGUF:Q8_0
+scripts/eval_pipeline.py ... --fk-resolver jebadiah   # --jebadiah-model and --jebadiah-url override the defaults
+```
+
+In code, call `check()` first, so that a missing model or a stopped Ollama fails before the run, and pass the resolver
+to the pipeline:
+
+```python
+fk_resolver = JebadiahFkResolver()
+fk_resolver.client.check()
+pipeline = PreparationPipeline(..., fk_resolver=fk_resolver)
+```
+
+- On an 8 GB GPU, `qwen3.5-text:4b` (2.9 GB) and Jebadiah (4.7 GB) do not stay loaded together. Ollama swaps them,
+  at about 4 to 6 seconds each time, which is why foreign keys are asked last in each round.
+- Its calls go to Ollama directly, not through the provider, so `--save-prompts` and the model-time, token and call
+  figures of a run do not include them.
+- Measured with the 0.5 rule: on 197 generated cases (misspelled and new names built from real record names) it was
+  right on 93%, proposed creating 13 records that already existed and linked 1 to a wrong record. On foreign-key
+  values recorded from a real run it was right on 56 of 58 hand-labelled ones. The cases are generated and the labels
+  are by hand, so treat these as indications. The model card claims English only.
+
+The prompt format and temperature come from Frontier Infra's Jebadiah (Apache-2.0).
 
 #### Local model
 

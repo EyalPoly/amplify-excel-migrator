@@ -23,6 +23,13 @@ from amplify_excel_migrator.agent.models import AgentEvent
 from amplify_excel_migrator.agent.pipeline import DEFAULT_REVIEW_BATCH, PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
+from amplify_excel_migrator.agent.resolvers.fk_jebadiah import (
+    DEFAULT_MODEL,
+    DEFAULT_URL,
+    JebadiahClient,
+    JebadiahFkResolver,
+    JebadiahUnavailable,
+)
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
 from amplify_excel_migrator.agent.resolvers.value import ValueResolver
@@ -188,6 +195,25 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
     }
 
 
+def _jebadiah_client(args: argparse.Namespace) -> JebadiahClient:
+    return JebadiahClient(model=args.jebadiah_model, base_url=args.jebadiah_url)
+
+
+def check_fk_resolver(args: argparse.Namespace) -> None:
+    if args.fk_resolver != "jebadiah":
+        return
+    try:
+        _jebadiah_client(args).check()
+    except JebadiahUnavailable as error:
+        raise SystemExit(str(error))
+
+
+def build_fk_resolver(args: argparse.Namespace, provider: Any, max_tokens: int) -> Any:
+    if args.fk_resolver == "jebadiah":
+        return JebadiahFkResolver(_jebadiah_client(args))
+    return FkResolver(provider, max_tokens=max_tokens)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser()
     p.add_argument("--excel", required=True)
@@ -225,6 +251,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Seconds the scripted reviewer waits before each prompt, to stand in for a person reading it.",
     )
+    p.add_argument(
+        "--fk-resolver",
+        choices=["llm", "jebadiah"],
+        default="llm",
+        help="What decides unmatched foreign keys: --model, or a local Jebadiah model served by Ollama.",
+    )
+    p.add_argument("--jebadiah-model", default=DEFAULT_MODEL)
+    p.add_argument("--jebadiah-url", default=DEFAULT_URL, help="Ollama root URL, without /v1.")
     p.add_argument("--out", default="scripts/pipeline_output.json")
     p.add_argument("--ground-truth", default="evals/header_ground_truth.yaml")
     p.add_argument(
@@ -255,6 +289,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    check_fk_resolver(args)
 
     # Before the Cognito prompt, so a bad fixture path or --answer fails before you type a password.
     ground_truth = load_ground_truth(args.ground_truth)
@@ -331,7 +366,7 @@ def main() -> None:
         schema_provider=schema_provider,
         event_sink=lambda e: events.append(stamp_event(e, recorder)),
         header_resolver=HeaderResolver(provider, max_tokens=max_tokens),
-        fk_resolver=FkResolver(provider, max_tokens=max_tokens),
+        fk_resolver=build_fk_resolver(args, provider, max_tokens),
         missing_required_resolver=MissingRequiredResolver(provider, max_tokens=max_tokens),
         value_resolver=ValueResolver(provider, max_tokens=max_tokens),
         max_rounds=args.max_rounds,
