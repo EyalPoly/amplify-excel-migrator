@@ -7,6 +7,7 @@ import pytest
 from amplify_excel_migrator.agent.models import ApprovalResult
 from amplify_excel_migrator.agent.pipeline import PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.fk import FkResolution
+from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolution
 from amplify_excel_migrator.agent.work_ahead import WorkAhead
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from tests.agent.test_pipeline import (
@@ -17,6 +18,7 @@ from tests.agent.test_pipeline import (
     _failing_then_clean,
     _fix,
     _fk_failure,
+    _missing_failure,
     ASK_HUMAN,
     PEOPLE_IN_CELL,
     _parse_failure,
@@ -284,3 +286,94 @@ def test_pick_is_the_same_for_any_work_ahead(setting):
     assert approval.seen_choices == [["A"], ["Ran Golan", "Naama Alon", "Dror Gilat"], ["B"]]
     assert wb.sheets()["Observation"]["reporterId"].tolist() == ["A", "Naama Alon", "B"]
     assert _work_ahead_threads() == []
+
+
+def test_foreign_keys_are_queued_after_values():
+    log = []
+
+    class LoggingValueResolver(FakeValueResolver):
+        def resolve(self, sheet_name, field, bad_value, rows, in_use=None):
+            log.append(("ask", bad_value, threading.current_thread().name))
+            return super().resolve(sheet_name, field, bad_value, rows, in_use)
+
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["a", "b"], "Depth": ["d0", "d1"]})})
+    failures = [
+        _fk_failure("reporter", "a", _candidates("a")),
+        _parse_failure(("depth", "d0")),
+        _fk_failure("reporter", "b", _candidates("b")),
+        _parse_failure(("depth", "d1")),
+    ]
+    values = LoggingValueResolver({"d0": _fix("0"), "d1": _fix("1")})
+    pipe = _value_pipeline(wb, _failing_then_clean(*failures), AnsweringHandler(), values)
+    pipe.fk_resolver = LoggingFkResolver(log)
+    pipe._work_ahead = WorkAhead(1)
+    try:
+        pipe._resolve_failures()
+    finally:
+        pipe._work_ahead.close()
+
+    assert [value for _, value, _ in log] == ["d0", "d1", "a", "b"]
+    assert all(thread.startswith("work-ahead") for _, _, thread in log)
+
+
+class LoggingMissingResolver:
+    """Gives a foreign-key job the chance to start while a missing-required question is being answered."""
+
+    def __init__(self, log, fk_started):
+        self.log, self._fk_started = log, fk_started
+
+    def resolve(self, sheet_name, field, samples):
+        self._fk_started.wait(0.2)
+        self.log.append(("missing", field["name"], threading.current_thread().name))
+        return MissingRequiredResolution("default", 1)
+
+
+def _mixed_pipeline(log, plans):
+    fk_started = threading.Event()
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["a", "b"], "code": ["x", "y"]})})
+    pipe = _value_pipeline(wb, FakeOrchestrator(plans), AnsweringHandler(), FakeValueResolver({}))
+    pipe.fk_resolver = LoggingFkResolver(log, on_call=lambda value: fk_started.set())
+    pipe.missing_required_resolver = LoggingMissingResolver(log, fk_started)
+    pipe._work_ahead = WorkAhead(1)
+    return pipe
+
+
+def _run_resolve(pipe):
+    try:
+        pipe._resolve_failures()
+    finally:
+        pipe._work_ahead.close()
+
+
+def test_foreign_keys_are_not_asked_until_missing_required_questions_are_answered():
+    log = []
+    failures = [
+        _fk_failure("reporter", "a", _candidates("a")),
+        _missing_failure("count"),
+        _fk_failure("reporter", "b", _candidates("b")),
+        _missing_failure("depth"),
+    ]
+    pipe = _mixed_pipeline(log, [_plan("Observation", failures), _plan("Observation", [])])
+
+    _run_resolve(pipe)
+
+    assert [value for _, value, _ in log] == ["count", "depth", "a", "b"]
+    assert all(thread.startswith("work-ahead") for kind, _, thread in log if kind == "ask")
+
+
+def test_an_already_asked_missing_required_group_does_not_hold_foreign_keys_back():
+    log = []
+    missing = _missing_failure("count")
+    pipe = _mixed_pipeline(
+        log,
+        [
+            _plan("Observation", [missing, _fk_failure("reporter", "a", _candidates("a"))]),
+            _plan("Observation", [missing, _fk_failure("reporter", "b", _candidates("b"))]),
+            _plan("Observation", []),
+        ],
+    )
+
+    _run_resolve(pipe)
+
+    assert [value for _, value, _ in log] == ["count", "a", "b"]
+    assert all(thread.startswith("work-ahead") for kind, _, thread in log if kind == "ask")

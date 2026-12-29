@@ -3,7 +3,7 @@ import threading
 import pytest
 
 from amplify_excel_migrator.agent.llm.base import AssistantTurn, ToolCall
-from amplify_excel_migrator.agent.resolvers.fk import FkResolution, FkResolver
+from amplify_excel_migrator.agent.resolvers.fk import FkResolution, FkResolver, FkResolverBase
 
 CANDIDATES = [
     {"name": "Dror Gilat", "id": "id-1", "score": 0.65},
@@ -211,3 +211,32 @@ def test_raising_in_flight_call_releases_the_waiter():
     second.join(5)
     assert isinstance(results["first"], RuntimeError)
     assert results["second"] == FkResolution(action="create", to_value=None)
+
+
+class CountingResolver(FkResolverBase):
+    def __init__(self, answers):
+        super().__init__()
+        self._answers = list(answers)
+        self.asked = 0
+
+    def _ask(self, sheet_name, column, bad_value, closest_existing):
+        self.asked += 1
+        return self._answers.pop(0)
+
+
+def test_subclass_overriding_ask_shares_one_answer_per_question():
+    resolver = CountingResolver([FkResolution("create", None)])
+
+    first = resolver.resolve("Observation", "reporter", "v", CANDIDATES)
+    second = resolver.resolve("Sighting", "photographer", "v", CANDIDATES)
+
+    assert first == second == FkResolution("create", None)
+    assert resolver.asked == 1
+
+
+def test_failed_ask_is_not_cached():
+    resolver = CountingResolver([None, FkResolution("create", None)])
+
+    assert resolver.resolve("S", "c", "v", CANDIDATES) is None
+    assert resolver.resolve("S", "c", "v", CANDIDATES) == FkResolution("create", None)
+    assert resolver.asked == 2

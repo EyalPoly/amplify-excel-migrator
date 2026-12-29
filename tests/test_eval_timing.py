@@ -45,10 +45,17 @@ def test_save_partial_writes_timing_and_events_for_a_crashed_run(tmp_path):
         now[0] = 2.0
     out = tmp_path / "partial.json"
 
-    save_partial(str(out), "qwen", [{"kind": "dry_run", "payload": {}, "ts": 1.0}], recorder, RuntimeError("down"))
+    save_partial(
+        str(out),
+        {"model": "qwen", "fk_resolver": "jebadiah"},
+        [{"kind": "dry_run", "payload": {}, "ts": 1.0}],
+        recorder,
+        RuntimeError("down"),
+    )
 
     data = json.loads(out.read_text())
     assert data["model"] == "qwen"
+    assert data["fk_resolver"] == "jebadiah"
     assert data["crashed"] == "RuntimeError: down"
     assert data["timing"]["by_stage"]["fk"]["total_s"] == 2.0
     assert data["events"][0]["kind"] == "dry_run"
