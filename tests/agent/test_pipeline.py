@@ -2493,3 +2493,49 @@ def test_a_column_left_blank_is_not_reported_twice():
         ("photographer", False),
         ("reporter", True),
     ]
+
+
+def test_foreign_keys_are_asked_after_the_other_kinds():
+    asked = []
+
+    class Fk:
+        def resolve(self, sheet_name, column, bad_value, closest_existing):
+            asked.append(bad_value)
+            return FkResolution("map", closest_existing[0]["name"])
+
+    class Value(FakeValueResolver):
+        def resolve(self, sheet_name, field, bad_value, rows, in_use=None):
+            asked.append(bad_value)
+            return super().resolve(sheet_name, field, bad_value, rows, in_use)
+
+    class Missing(FakeMissingRequiredResolver):
+        def resolve(self, sheet_name, field, samples):
+            asked.append(field["name"])
+            return super().resolve(sheet_name, field, samples)
+
+    wb = WorkbookEditor(
+        {"Observation": pd.DataFrame({"reporterId": ["Drorr", "Arikk"], "Depth": ["d0", "d1"], "code": ["a", "b"]})}
+    )
+    failures = [
+        _fk_failure("reporter", "Drorr", DROR_AND_ARIK),
+        _parse_failure(("depth", "d0")),
+        _missing_failure("count"),
+        _fk_failure("reporter", "Arikk", DROR_AND_ARIK),
+        _parse_failure(("depth", "d1")),
+    ]
+    pipe = PreparationPipeline(
+        None,
+        _failing_then_clean(*failures),
+        wb,
+        AnsweringHandler(),
+        _value_schema_provider,
+        lambda e: None,
+        None,
+        Fk(),
+        missing_required_resolver=Missing({"count": MissingRequiredResolution("default", 1)}),
+        value_resolver=Value({"d0": _fix("0"), "d1": _fix("1")}),
+    )
+
+    pipe._resolve_failures()
+
+    assert asked == ["d0", "count", "d1", "Drorr", "Arikk"]

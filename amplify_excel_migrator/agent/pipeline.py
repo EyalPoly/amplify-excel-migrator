@@ -596,7 +596,14 @@ class PreparationPipeline:
 
             # A cell that fails as the top-level `count` and as `individualGroups.count` is resolved once, as the
             # total, so the top-level group goes first whatever order the failures came in.
-            actionable.sort(key=lambda item: item[1]["kind"] == "parse" and "." in str(item[1]["column"]))
+            # Foreign keys go last: their resolver may be a second local model, and two that do not fit in GPU
+            # memory together are swapped on every change of kind.
+            actionable.sort(
+                key=lambda item: (
+                    item[1]["kind"] == "fk_not_found",
+                    item[1]["kind"] == "parse" and "." in str(item[1]["column"]),
+                )
+            )
             progressed = False
             self._queue_ahead(actionable, sheets, attempted_fk, attempted_value)
             try:

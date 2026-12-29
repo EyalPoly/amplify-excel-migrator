@@ -284,3 +284,31 @@ def test_pick_is_the_same_for_any_work_ahead(setting):
     assert approval.seen_choices == [["A"], ["Ran Golan", "Naama Alon", "Dror Gilat"], ["B"]]
     assert wb.sheets()["Observation"]["reporterId"].tolist() == ["A", "Naama Alon", "B"]
     assert _work_ahead_threads() == []
+
+
+def test_foreign_keys_are_queued_after_values():
+    log = []
+
+    class LoggingValueResolver(FakeValueResolver):
+        def resolve(self, sheet_name, field, bad_value, rows, in_use=None):
+            log.append(("ask", bad_value, threading.current_thread().name))
+            return super().resolve(sheet_name, field, bad_value, rows, in_use)
+
+    wb = WorkbookEditor({"Observation": pd.DataFrame({"reporterId": ["a", "b"], "Depth": ["d0", "d1"]})})
+    failures = [
+        _fk_failure("reporter", "a", _candidates("a")),
+        _parse_failure(("depth", "d0")),
+        _fk_failure("reporter", "b", _candidates("b")),
+        _parse_failure(("depth", "d1")),
+    ]
+    values = LoggingValueResolver({"d0": _fix("0"), "d1": _fix("1")})
+    pipe = _value_pipeline(wb, _failing_then_clean(*failures), AnsweringHandler(), values)
+    pipe.fk_resolver = LoggingFkResolver(log)
+    pipe._work_ahead = WorkAhead(1)
+    try:
+        pipe._resolve_failures()
+    finally:
+        pipe._work_ahead.close()
+
+    assert [value for _, value, _ in log] == ["d0", "d1", "a", "b"]
+    assert all(thread.startswith("work-ahead") for _, _, thread in log)
