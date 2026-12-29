@@ -6,7 +6,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pytest  # noqa: E402
 
 import eval_pipeline  # noqa: E402
-from eval_pipeline import build_fk_resolver, build_parser, effective_work_ahead, parse_args  # noqa: E402
+from eval_pipeline import (  # noqa: E402
+    build_fk_resolver,
+    build_parser,
+    describe_run,
+    effective_work_ahead,
+    parse_args,
+)
 
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver  # noqa: E402
 from amplify_excel_migrator.agent.resolvers.fk_jebadiah import (  # noqa: E402
@@ -124,3 +130,15 @@ def test_llm_resolver_is_not_checked_against_jebadiah(monkeypatch):
     monkeypatch.setattr(JebadiahClient, "check", not_reached)
 
     eval_pipeline.check_fk_resolver(parse_args(["--excel", "x.xlsx"]))
+
+
+def test_run_description_names_the_default_resolver():
+    args = parse_args(["--excel", "x.xlsx"])
+
+    assert describe_run(args) == {"model": "qwen3.5-text:4b", "fk_resolver": "llm"}
+
+
+def test_run_description_names_the_jebadiah_model():
+    args = parse_args(["--excel", "x.xlsx", "--fk-resolver", "jebadiah", "--jebadiah-model", "m"])
+
+    assert describe_run(args) == {"model": "qwen3.5-text:4b", "fk_resolver": "jebadiah", "jebadiah_model": "m"}

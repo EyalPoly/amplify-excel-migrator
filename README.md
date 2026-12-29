@@ -267,6 +267,8 @@ ollama pull hf.co/frontier-infra/jebadiah-4b-v2-GGUF:Q8_0
 scripts/eval_pipeline.py ... --fk-resolver jebadiah   # --jebadiah-model and --jebadiah-url override the defaults
 ```
 
+The eval's output file records the resolver as `fk_resolver`, with `jebadiah_model` when it is used.
+
 In code, call `check()` first, so that a missing model or a stopped Ollama fails before the run, and pass the resolver
 to the pipeline:
 

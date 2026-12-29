@@ -58,7 +58,8 @@ class JebadiahClient:
         post: Callable[..., Any] = requests.post,
     ):
         self.model = model
-        self.base_url = base_url.rstrip("/")
+        # the OpenAI-compatible URL is easy to pass by mistake, and /api/show under it answers 404
+        self.base_url = base_url.rstrip("/").removesuffix("/v1")
         self._timeout = timeout
         self._post = post
 

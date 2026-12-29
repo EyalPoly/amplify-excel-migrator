@@ -128,12 +128,20 @@ class PromptRecorder:
         return self._inner.generate(system, messages, tools)
 
 
+def describe_run(args: argparse.Namespace) -> Dict[str, str]:
+    """What the run used, so that the output files of two runs can be told apart."""
+    described = {"model": args.model, "fk_resolver": args.fk_resolver}
+    if args.fk_resolver == "jebadiah":
+        described["jebadiah_model"] = args.jebadiah_model
+    return described
+
+
 def save_partial(
-    path: str, model: str, events: List[Dict[str, Any]], recorder: TimingRecorder, error: BaseException
+    path: str, run: Dict[str, str], events: List[Dict[str, Any]], recorder: TimingRecorder, error: BaseException
 ) -> None:
     """A crashed run still leaves its timing and events behind, since the slow part is often what crashed."""
     out = {
-        "model": model,
+        **run,
         "crashed": f"{type(error).__name__}: {error}",
         "timing": summarize(recorder),
         "events": events,
@@ -258,7 +266,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="What decides unmatched foreign keys: --model, or a local Jebadiah model served by Ollama.",
     )
     p.add_argument("--jebadiah-model", default=DEFAULT_MODEL)
-    p.add_argument("--jebadiah-url", default=DEFAULT_URL, help="Ollama root URL, without /v1.")
+    p.add_argument("--jebadiah-url", default=DEFAULT_URL, help="Ollama root URL; a trailing /v1 is dropped.")
     p.add_argument("--out", default="scripts/pipeline_output.json")
     p.add_argument("--ground-truth", default="evals/header_ground_truth.yaml")
     p.add_argument(
@@ -378,12 +386,12 @@ def main() -> None:
     try:
         report = pipeline.run()
     except BaseException as exc:
-        save_partial(args.out, args.model, events, recorder, exc)
+        save_partial(args.out, describe_run(args), events, recorder, exc)
         print(format_summary(summarize(recorder)))
         raise
     timing = summarize(recorder)
     out = {
-        "model": args.model,
+        **describe_run(args),
         "score": score(events, report),
         "timing": timing,
         "events": events,

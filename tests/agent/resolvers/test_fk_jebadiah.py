@@ -350,3 +350,17 @@ def test_default_resolver_uses_the_default_model_and_url():
     client = JebadiahFkResolver().client
 
     assert (client.model, client.base_url) == (DEFAULT_MODEL, DEFAULT_URL)
+
+
+@pytest.mark.parametrize("url", ["http://host:1/v1", "http://host:1/v1/"])
+def test_a_trailing_v1_is_dropped_from_the_url(url):
+    fake = FakeOllama()
+
+    JebadiahClient(base_url=url, post=fake).check()
+
+    assert fake.calls[0]["url"] == "http://host:1/api/show"
+
+
+@pytest.mark.parametrize("url", ["http://v1:11434", "http://host/v1/ollama", "http://host/apiv1"])
+def test_v1_elsewhere_in_the_url_is_kept(url):
+    assert JebadiahClient(base_url=url).base_url == url
