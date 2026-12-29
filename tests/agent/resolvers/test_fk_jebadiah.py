@@ -1,13 +1,18 @@
 import datetime
 import json
+import logging
 import math
 
 import pytest
 import requests
 
+from amplify_excel_migrator.agent.resolvers.fk import FkResolution
 from amplify_excel_migrator.agent.resolvers.fk_jebadiah import (
+    DEFAULT_MODEL,
+    DEFAULT_URL,
     SAME_PERSON_QUESTION,
     JebadiahClient,
+    JebadiahFkResolver,
     JebadiahUnavailable,
     build_prompt,
 )
@@ -214,3 +219,134 @@ def test_check_reports_other_http_errors_without_the_pull_command():
 
     assert "500" in str(raised.value)
     assert "ollama pull" not in str(raised.value)
+
+
+def candidates(*names):
+    return [{"name": name, "id": f"id-{i}", "score": 0.5} for i, name in enumerate(names)]
+
+
+def resolver_for(fake, **kwargs):
+    return JebadiahFkResolver(JebadiahClient(post=fake), **kwargs)
+
+
+def resolve(resolver, *names, value="דרור גילט"):
+    return resolver.resolve("Observation", "reporter", value, candidates(*names))
+
+
+def test_clear_match_maps_to_the_candidate_name():
+    fake = FakeOllama({"דרור גלעד": 0.9})
+
+    assert resolve(resolver_for(fake), "דרור גלעד") == FkResolution("map", "דרור גלעד")
+
+
+def test_best_candidate_wins_even_when_it_is_second():
+    fake = FakeOllama({"a": 0.6, "b": 0.9, "c": 0.7})
+
+    assert resolve(resolver_for(fake), "a", "b", "c") == FkResolution("map", "b")
+
+
+def test_tie_keeps_the_earlier_candidate():
+    fake = FakeOllama({"a": 0.8, "b": 0.8})
+
+    assert resolve(resolver_for(fake), "a", "b") == FkResolution("map", "a")
+
+
+@pytest.mark.parametrize(
+    "p, expected",
+    [
+        (0.501, FkResolution("map", "a")),
+        (0.499, FkResolution("create", None)),
+        (0.05, FkResolution("create", None)),
+    ],
+)
+def test_thresholds(p, expected):
+    assert resolve(resolver_for(FakeOllama({"a": p})), "a") == expected
+
+
+def test_exactly_the_threshold_maps():
+    fake = FakeOllama(top_logprobs=tokens(A=-1.0, B=-1.0))
+
+    assert resolve(resolver_for(fake), "a") == FkResolution("map", "a")
+
+
+def test_only_the_top_three_candidates_are_asked():
+    fake = FakeOllama({"a": 0.1, "b": 0.2, "c": 0.3, "d": 0.9, "e": 0.9})
+
+    result = resolve(resolver_for(fake), "a", "b", "c", "d", "e")
+
+    assert result == FkResolution("create", None)
+    assert fake.records_asked == ["a", "b", "c"]
+
+
+def test_fewer_than_three_candidates_asks_each_once():
+    fake = FakeOllama({"a": 0.1, "b": 0.2})
+
+    resolve(resolver_for(fake), "a", "b")
+
+    assert fake.records_asked == ["a", "b"]
+
+
+def test_no_candidates_returns_none_without_a_call():
+    fake = FakeOllama()
+
+    assert resolve(resolver_for(fake)) is None
+    assert fake.calls == []
+
+
+def test_ollama_failure_returns_none_and_stops_asking(caplog):
+    fake = FakeOllama({"a": 0.9, "b": 0.1}, error=requests.Timeout("too slow"))
+    resolver = resolver_for(fake)
+
+    with caplog.at_level(logging.WARNING):
+        assert resolve(resolver, "a", "b") is None
+
+    assert len(fake.calls) == 1
+    assert resolver.client.model in caplog.text and resolver.client.base_url in caplog.text
+
+    fake.error = None
+    assert resolve(resolver, "a", "b") == FkResolution("map", "a")
+
+
+def test_failure_after_a_match_does_not_keep_the_partial_answer():
+    class FailsOnSecondCall(FakeOllama):
+        def __call__(self, url, json=None, timeout=None):
+            if len(self.calls) == 1:
+                self.error = requests.ConnectionError("gone")
+            return super().__call__(url, json=json, timeout=timeout)
+
+    fake = FailsOnSecondCall({"a": 0.9, "b": 0.1, "c": 0.1})
+
+    assert resolve(resolver_for(fake), "a", "b", "c") is None
+    assert len(fake.calls) == 2
+
+
+def test_repeat_question_asks_ollama_once_across_sheets_and_columns():
+    fake = FakeOllama({"a": 0.9, "b": 0.1, "c": 0.1})
+    resolver = resolver_for(fake)
+
+    first = resolver.resolve("Observation", "reporter", "v", candidates("a", "b", "c"))
+    second = resolver.resolve("Sighting", "photographer", "v", candidates("a", "b", "c"))
+
+    assert first == second == FkResolution("map", "a")
+    assert len(fake.calls) == 3
+
+
+def test_custom_threshold_and_top_n_are_used():
+    fake = FakeOllama({"a": 0.6, "b": 0.9})
+
+    result = resolve(resolver_for(fake, map_threshold=0.7, top_n=1), "a", "b")
+
+    assert result == FkResolution("create", None)
+    assert fake.records_asked == ["a"]
+
+
+@pytest.mark.parametrize("kwargs", [{"map_threshold": -0.1}, {"map_threshold": 1.1}, {"top_n": 0}])
+def test_invalid_arguments_raise_value_error(kwargs):
+    with pytest.raises(ValueError):
+        JebadiahFkResolver(**kwargs)
+
+
+def test_default_resolver_uses_the_default_model_and_url():
+    client = JebadiahFkResolver().client
+
+    assert (client.model, client.base_url) == (DEFAULT_MODEL, DEFAULT_URL)

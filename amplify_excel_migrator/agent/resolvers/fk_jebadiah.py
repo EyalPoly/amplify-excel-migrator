@@ -6,10 +6,13 @@ from Frontier Infra's Jebadiah and its AINode prompt (Apache-2.0).
 """
 
 import json
+import logging
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
+
+from amplify_excel_migrator.agent.resolvers.fk import FkResolution, FkResolverBase
 
 SAME_PERSON_QUESTION = (
     "The cell and the existing record name the same person or place, and differ only by a spelling variant, "
@@ -19,6 +22,8 @@ SAME_PERSON_QUESTION = (
 NOUL_TEMPERATURE = 1.3319
 DEFAULT_MODEL = "hf.co/frontier-infra/jebadiah-4b-v2-GGUF:Q8_0"
 DEFAULT_URL = "http://localhost:11434"
+
+logger = logging.getLogger(__name__)
 
 _PROMPT = (
     "<|im_start|>system\nYou are a decision function. Answer with the single letter of the best option and "
@@ -93,3 +98,36 @@ class JebadiahClient:
             raise JebadiahUnavailable(f"Model not found in Ollama. Run: ollama pull {self.model}")
         if reply.status_code >= 400:
             raise JebadiahUnavailable(f"Ollama at {self.base_url} answered /api/show with {reply.status_code}.")
+
+
+class JebadiahFkResolver(FkResolverBase):
+    """Maps to the candidate judged most likely the same, or creates when none reaches the threshold."""
+
+    def __init__(self, client: Optional[JebadiahClient] = None, map_threshold: float = 0.5, top_n: int = 3):
+        if not 0 <= map_threshold <= 1:
+            raise ValueError("map_threshold must be between 0 and 1.")
+        if top_n < 1:
+            raise ValueError("top_n must be at least 1.")
+        super().__init__()
+        self.client = client or JebadiahClient()
+        self._map_threshold = map_threshold
+        self._top_n = top_n
+
+    def _ask(
+        self, sheet_name: str, column: str, bad_value: Any, closest_existing: List[Dict[str, Any]]
+    ) -> Optional[FkResolution]:
+        best_name: Optional[str] = None
+        best_probability = 0.0
+        for candidate in closest_existing[: self._top_n]:
+            try:
+                probability = self.client.yes_probability(bad_value, candidate["name"])
+            except JebadiahUnavailable as error:
+                logger.warning(f"No answer from {self.client.model} at {self.client.base_url}: {error}")
+                return None
+            if best_name is None or probability > best_probability:
+                best_name, best_probability = candidate["name"], probability
+        if best_name is None:
+            return None
+        if best_probability >= self._map_threshold:
+            return FkResolution("map", best_name)
+        return FkResolution("create", None)
