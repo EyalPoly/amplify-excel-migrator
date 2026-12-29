@@ -231,7 +231,7 @@ A foreign-key value that differs from one record only in capitals, spacing or in
 linked as in `migrate`, and the linked pairs are reported in one `fk_links` event before the upload is reviewed (the conversational agent emits the same event).
 A foreign-key value the model produces no answer for is listed with the ones needing a human decision instead of being left unflagged.
 The same unmatched value with the same candidates is sent to the model once per run, even across columns; each column still gets its own approval.
-In each round the foreign-key questions come last. While you review a proposal, the model answers the next foreign-key and value questions in the background (`PreparationPipeline(work_ahead=N)`: the number of background requests; `0` asks each question only when it is reached, and the default is 1).
+In each round the foreign-key questions come last, and they are not worked on ahead until the round's missing-required questions are answered. While you review a proposal, the model answers the next foreign-key and value questions in the background (`PreparationPipeline(work_ahead=N)`: the number of background requests; `0` asks each question only when it is reached, and the default is 1).
 You see the same proposals in the same order either way, and an error from the model server appears at the question it belongs to. More than 1 helps only if the server answers requests in parallel
 (`OLLAMA_NUM_PARALLEL` on Ollama); otherwise the extra requests queue. On the test GPU 4 parallel requests were only 1.24x faster than one, so the default stays 1.
 Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_trajectory.py`, plus
@@ -278,8 +278,9 @@ pipeline = PreparationPipeline(..., fk_resolver=fk_resolver)
 
 - On an 8 GB GPU, `qwen3.5-text:4b` (2.9 GB) and Jebadiah (4.7 GB) do not stay loaded together. Ollama swaps them,
   at about 4 to 6 seconds each time, which is why foreign keys are asked last in each round.
-- Its calls go to Ollama directly, not through the provider, so `--save-prompts` and the model-time, token and call
-  figures of a run do not include them.
+- Its calls go to Ollama directly, not through the provider, so `--save-prompts` and the call, token and per-stage
+  LLM figures of a run do not include them. Time spent waiting for a background Jebadiah answer does count as waiting on
+  the model; with `--work-ahead 0` it counts as local time.
 - Measured with the 0.5 rule: on 197 generated cases (misspelled and new names built from real record names) it was
   right on 93%, proposed creating 13 records that already existed and linked 1 to a wrong record. On foreign-key
   values recorded from a real run it was right on 56 of 58 hand-labelled ones. The cases are generated and the labels

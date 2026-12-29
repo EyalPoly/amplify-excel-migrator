@@ -605,7 +605,12 @@ class PreparationPipeline:
                 )
             )
             progressed = False
-            self._queue_ahead(actionable, sheets, attempted_fk, attempted_value)
+            # Missing-required questions are asked on this thread, so foreign keys are not worked ahead until the
+            # last one is answered: the two models would otherwise still take turns on the GPU.
+            unasked_missing = {(s, g["column"]) for s, g in actionable if g["kind"] == "missing_required"}
+            unasked_missing -= attempted_missing
+            held = [item for item in actionable if unasked_missing and item[1]["kind"] == "fk_not_found"]
+            self._queue_ahead([item for item in actionable if item not in held], sheets, attempted_fk, attempted_value)
             try:
                 for sheet_name, group in actionable:
                     if group["kind"] == "parse":
@@ -627,6 +632,9 @@ class PreparationPipeline:
                         progressed |= self._flush_mappings()
                         with self._span("missing_required"):
                             progressed |= self._resolve_missing_required(sheet_name, group, sheets)
+                        unasked_missing.discard((sheet_name, group["column"]))
+                        if not unasked_missing:
+                            self._queue_ahead(held, sheets, attempted_fk, attempted_value)
                 progressed |= self._flush_mappings()
             finally:
                 self._pending = []
