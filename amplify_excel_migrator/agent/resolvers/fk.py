@@ -38,10 +38,8 @@ class FkResolution:
     to_value: Optional[str]
 
 
-class FkResolver:
-    def __init__(self, provider: LLMProvider, max_tokens: int = RESOLVER_MAX_TOKENS):
-        self._provider = provider
-        self._max_tokens = max_tokens
+class FkResolverBase:
+    def __init__(self) -> None:
         self._resolutions: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], FkResolution] = {}
         self._lock = threading.Lock()
         self._in_flight: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], threading.Event] = {}
@@ -78,6 +76,18 @@ class FkResolver:
             with self._lock:
                 del self._in_flight[key]
             in_flight.set()
+
+    def _ask(
+        self, sheet_name: str, column: str, bad_value: Any, closest_existing: List[Dict[str, Any]]
+    ) -> Optional[FkResolution]:
+        raise NotImplementedError
+
+
+class FkResolver(FkResolverBase):
+    def __init__(self, provider: LLMProvider, max_tokens: int = RESOLVER_MAX_TOKENS):
+        super().__init__()
+        self._provider = provider
+        self._max_tokens = max_tokens
 
     def _ask(
         self, sheet_name: str, column: str, bad_value: Any, closest_existing: List[Dict[str, Any]]
