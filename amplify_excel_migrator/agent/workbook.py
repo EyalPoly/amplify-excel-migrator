@@ -1,6 +1,6 @@
 """In-memory editable workbook backing the agent's proposed changes."""
 
-from typing import Any, Dict, List
+from typing import Any, Collection, Dict, List
 
 import pandas as pd
 
@@ -46,13 +46,32 @@ class WorkbookEditor:
             raise ValueError(f"Column '{new}' already exists in sheet '{sheet_name}'")
         self._sheets[sheet_name] = df.rename(columns={current: new})
 
-    def apply_value_mapping(self, sheet_name: str, column: str, from_value: Any, to_value: Any) -> int:
+    def set_cell(self, sheet_name: str, row: Any, column: str, value: Any) -> None:
+        """Write one cell, adding the column if the sheet lacks it. `row` is the frame's row label."""
+        df = self._sheets[sheet_name]
+        if row not in df.index:
+            raise KeyError(f"Row {row!r} not in sheet '{sheet_name}'")
+        if column not in df.columns:
+            df[column] = pd.Series(None, index=df.index, dtype=object)
+        try:
+            df.at[row, column] = value
+        except TypeError:
+            # An empty column is float64, which refuses text.
+            df[column] = df[column].astype(object)
+            df.at[row, column] = value
+
+    def apply_value_mapping(
+        self, sheet_name: str, column: str, from_value: Any, to_value: Any, skip_rows: Collection[Any] = ()
+    ) -> int:
+        """Replace a value in every row but `skip_rows` (row labels). Returns the number of rows changed."""
         df = self._sheets[sheet_name]
         if column not in df.columns:
             raise KeyError(f"Column '{column}' not in sheet '{sheet_name}'")
         mask = df[column].isna() if from_value is None else df[column] == from_value
         if not mask.any():
             raise ValueError(f"Value {from_value!r} not present in column '{column}' of sheet '{sheet_name}'")
+        if skip_rows:
+            mask &= ~df.index.isin(list(skip_rows))
         try:
             df.loc[mask, column] = to_value
         except TypeError:

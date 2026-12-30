@@ -78,7 +78,9 @@ def _prompt(sheet_name: str, row: GroupRow) -> str:
         "Rules:",
         "- Answer 'one_value' when the cell is a single measurement, even with a unit, a sign or a part name: "
         "'100+', '1.7 מטר' and '95+60 tail' are each one value.",
-        "- Answer 'groups' when the cell gives different sizes for different animals. List one group per size.",
+        "- Answer 'groups' when the cell gives different sizes for different animals. List one group per size. "
+        "Two sizes side by side, as in '35/45', '35,45' or '35 45', are two groups.",
+        "- When the cell labels a group, for example as male or female, give that label for the group too.",
         "- Give only what the cell to read says. Use null for everything else, also when another cell says it.",
         "- Copy sizes as written, digits only: '80-90' stays '80-90'. '100+' or 'above 100' is '100'.",
         "- A number of animals is not a size: '3*60' is one group of size '60'. Leave the number of animals out.",

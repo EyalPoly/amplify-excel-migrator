@@ -545,7 +545,7 @@ class FieldParser:
             return self._convert_single_value(
                 field, field_name, input_value, use_dash_notation=True, average_ranges=average_ranges
             )
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, OverflowError) as e:
             logger.warning(
                 f"Failed to parse field '{field_name}' with value '{input_value}' (type: {type(input_value).__name__}) "
                 f"for field type '{field['type']}': {e}",

@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 
 
@@ -141,3 +142,37 @@ def test_apply_value_mapping_writes_a_number_into_text_column_with_blanks():
     editor = WorkbookEditor({"S": pd.DataFrame({"code": ["a", None]})})
     editor.apply_value_mapping("S", "code", None, 5)
     assert editor.sheets()["S"]["code"].tolist() == ["a", 5]
+
+
+def test_set_cell_adds_a_missing_column_with_the_other_rows_blank():
+    editor = _editor()
+    editor.set_cell("Reporter", 1, "groups", "[1]")
+    column = editor.sheets()["Reporter"]["groups"]
+    assert column.isna().tolist() == [True, False] and column[1] == "[1]"
+
+
+def test_set_cell_writes_text_into_an_empty_column():
+    editor = WorkbookEditor({"S": pd.DataFrame({"groups": [float("nan")] * 2})})
+    editor.set_cell("S", 0, "groups", "[1]")
+    assert editor.cell("S", 0, "groups") == "[1]"
+    assert pd.isna(editor.cell("S", 1, "groups"))
+
+
+def test_set_cell_changes_only_that_row():
+    editor = _editor()
+    editor.set_cell("Reporter", 1, "name", "c")
+    assert editor.sheets()["Reporter"]["name"].tolist() == ["a", "c"]
+
+
+def test_set_cell_rejects_an_unknown_row():
+    editor = _editor()
+    with pytest.raises(KeyError):
+        editor.set_cell("Reporter", 7, "name", "c")
+    assert len(editor.sheets()["Reporter"]) == 2
+
+
+def test_apply_value_mapping_leaves_skipped_rows():
+    editor = WorkbookEditor({"S": pd.DataFrame({"a": ["x", "x", "y"]})})
+    assert editor.apply_value_mapping("S", "a", "x", "z", skip_rows={1}) == 1
+    assert editor.sheets()["S"]["a"].tolist() == ["z", "x", "y"]
+    assert editor.apply_value_mapping("S", "a", "x", "z", skip_rows={1}) == 0
