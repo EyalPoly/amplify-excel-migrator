@@ -47,7 +47,7 @@ def draft_groups(
             # Not shared with the other groups: a sex given for one says the row's own `Both` is not each group's.
             columns[name] = [read_value(field, group[name], parser) if name in group else None for group in split]
         elif name == row.total_field:
-            columns[name] = _divide_count(field, row, size, parser)
+            columns[name] = _counts(field, row, size, parser)
         elif name in row.cells and name not in row.failing:
             try:
                 columns[name] = _shared_values(field, row.cells[name], size, parser)
@@ -62,17 +62,17 @@ def _dash_parts(value: Any) -> List[str]:
     return [part.strip() for part in value.split("-") if part.strip()] if isinstance(value, str) else []
 
 
-def _divide_count(field: Dict[str, Any], row: GroupRow, size: int, parser: FieldParser) -> List[Any]:
+def _counts(field: Dict[str, Any], row: GroupRow, size: int, parser: FieldParser) -> List[Any]:
+    """Blank unless the sheet itself says them: a total divided evenly looks right in the form and rarely is."""
+    if size == 1:
+        return [row.total]
     parts = _dash_parts(row.cells.get(field["name"]))
     if len(parts) > 1 and len(parts) == size:
         try:
             return [read_value(field, part, parser) for part in parts]
         except ValueError:
             pass
-    if row.total is None or row.total < size:
-        return [None] * size
-    share, extra = divmod(row.total, size)
-    return [share + 1 if i < extra else share for i in range(size)]
+    return [None] * size
 
 
 def _shared_values(field: Dict[str, Any], cell: Any, size: int, parser: FieldParser) -> List[Any]:

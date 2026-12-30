@@ -48,12 +48,10 @@ def test_a_range_becomes_its_midpoint():
     assert [g["width"] for g in groups] == [85.0, 130.0]
 
 
-@pytest.mark.parametrize(
-    "total, size, counts", [(3, 2, [2, 1]), (4, 2, [2, 2]), (2, 3, [None] * 3), (None, 2, [None] * 2)]
-)
-def test_missing_counts_divide_the_total(total, size, counts):
-    groups, _ = _draft(_row(total, width="x"), [{"width": "60"}] * size)
-    assert [g.get("count") for g in groups] == counts
+@pytest.mark.parametrize("count, total", [(4, 4), (1, 1), (None, None), ("2-3-1", 6), ("2-x", None)])
+def test_counts_the_sheet_does_not_give_per_group_stay_blank(count, total):
+    groups, unread = _draft(_row(total, count=count, width="x"), [{"width": "60"}, {"width": "70"}])
+    assert groups == [{"width": 60.0}, {"width": 70.0}] and unread == {}
 
 
 def test_partly_missing_counts_stay_blank():
@@ -99,7 +97,7 @@ def test_a_date_in_a_number_column_is_reported():
 
 def test_no_split_gives_shared_values_only():
     row = _row(4, count=4, width="60 80", sex="Both")
-    assert _draft(row, [{}, {}])[0] == [{"count": 2, "sex": "BOTH"}] * 2
+    assert _draft(row, [{}, {}])[0] == [{"sex": "BOTH"}] * 2
     assert _draft(row, [{}])[0] == [{"count": 4, "sex": "BOTH"}]
 
 

@@ -42,16 +42,16 @@ def _row(total_field="count", failing=("width",), total=4, **cells):
     return GroupRow(fields=FIELDS, cells=cells, failing=list(failing), total_field=total_field, total=total)
 
 
-def _group(animals=None, width=None, sex=None, **other):
-    return {"animals": animals, "width": width, "sex": sex, **other}
+def _group(width=None, sex=None, **other):
+    return {"width": width, "sex": sex, **other}
 
 
 def _groups(*groups):
     return {"action": "groups", "groups": list(groups)}
 
 
-GOOD = _groups(_group(3, "50"), _group(1, "30"))
-GOOD_SPLIT = GroupSplit("groups", [{"count": 3, "width": "50"}, {"count": 1, "width": "30"}])
+GOOD = _groups(_group("50"), _group("30"))
+GOOD_SPLIT = GroupSplit("groups", [{"width": "50"}, {"width": "30"}])
 ONE_VALUE = {"action": "one_value", "groups": []}
 
 
@@ -67,8 +67,8 @@ def test_groups_are_returned_by_sub_field_name():
 
 
 def test_blank_and_numeric_answers_are_normalised():
-    result, _ = _resolve([_groups(_group(3, 50, sex=" "), _group(1, 30.0))])
-    assert result == GroupSplit("groups", [{"count": 3, "width": "50"}, {"count": 1, "width": "30.0"}])
+    result, _ = _resolve([_groups(_group(50, sex=" "), _group(30.0))])
+    assert result == GroupSplit("groups", [{"width": "50"}, {"width": "30.0"}])
 
 
 def test_one_value_is_returned():
@@ -80,18 +80,14 @@ def test_one_value_is_returned():
 @pytest.mark.parametrize(
     "bad, reason",
     [
-        (_groups(_group(4, "50")), "at least two groups"),
-        (_groups(_group(3, "55"), _group(1, "30")), "'55' has a number that is not in the row"),
-        (_groups(_group(3, "tail"), _group(1, "30")), "'tail' is not a valid Float"),
-        (_groups(_group(3, "nan"), _group(1, "30")), "'nan' is not a valid Float"),
-        (_groups(_group(3, "50", sex="HERMAPHRODITE"), _group(1, "30")), "HERMAPHRODITE"),
-        (_groups(_group(0, "50"), _group(1, "30")), "animals must be"),
-        (_groups(_group(1.5, "50"), _group(1, "30")), "animals must be"),
-        (_groups(_group(True, "50"), _group(1, "30")), "animals must be"),
-        (_groups(_group(3), _group(1)), "No group has a value for width"),
-        (_groups({"count": 3, "width": "50"}, _group(1, "30")), "unknown property 'count'"),
-        (_groups(_group("three", "50"), _group(1, "30")), "animals must be"),
-        (_groups(_group(3, length="50"), _group(1, length="30")), "unknown property 'length'. Use animals, width, sex"),
+        (_groups(_group("50")), "at least two groups"),
+        (_groups(_group("55"), _group("30")), "'55' has a number that is not in the row"),
+        (_groups(_group("tail"), _group("30")), "'tail' is not a valid Float"),
+        (_groups(_group("nan"), _group("30")), "'nan' is not a valid Float"),
+        (_groups(_group("50", sex="HERMAPHRODITE"), _group("30")), "HERMAPHRODITE"),
+        (_groups(_group(), _group()), "No group has a value for width"),
+        (_groups({"count": 3, "width": "50"}, _group("30")), "unknown property 'count'"),
+        (_groups(_group(length="50"), _group(length="30")), "unknown property 'length'. Use only width, sex"),
         ({"action": "groups"}, "must be a list"),
         (_groups("50", "30"), "must be a list"),
         ({"action": "split", "groups": []}, "action must be"),
@@ -105,13 +101,13 @@ def test_a_bad_draft_is_sent_back_once_with_the_reason(bad, reason):
 
 
 def test_a_draft_that_still_fails_keeps_the_verdict():
-    result, provider = _resolve([_groups(_group(4, "50")), _groups(_group(3, "55"), _group(1, "30"))])
+    result, provider = _resolve([_groups(_group("50")), _groups(_group("55"), _group("30"))])
     assert result == GroupSplit("groups", [])
     assert provider.calls == 2
 
 
 def test_a_failed_draft_followed_by_no_tool_call_keeps_the_verdict():
-    assert _resolve([_groups(_group(4, "50")), None])[0] == GroupSplit("groups", [])
+    assert _resolve([_groups(_group("50")), None])[0] == GroupSplit("groups", [])
 
 
 def test_no_tool_call_twice_is_no_answer():
@@ -119,23 +115,18 @@ def test_no_tool_call_twice_is_no_answer():
 
 
 def test_an_invalid_draft_then_one_value_is_one_value():
-    assert _resolve([_groups(_group(4, "50")), ONE_VALUE])[0] == GroupSplit("one_value", [])
+    assert _resolve([_groups(_group("50")), ONE_VALUE])[0] == GroupSplit("one_value", [])
 
 
 def test_a_verdict_from_one_row_is_not_kept_for_the_next():
-    resolver = GroupSplitResolver(SequenceProvider([_groups(_group(4, "50")), None, None, None]))
+    resolver = GroupSplitResolver(SequenceProvider([_groups(_group("50")), None, None, None]))
     assert resolver.resolve("Observation", _row()) == GroupSplit("groups", [])
     assert resolver.resolve("Observation", _row()) is None
 
 
 def test_a_number_from_another_group_cell_is_allowed():
-    result, _ = _resolve([_groups(_group(3, "120"), _group(1, "30"))], _row(length=120))
+    result, _ = _resolve([_groups(_group("120"), _group("30"))], _row(length=120))
     assert result.groups[0]["width"] == "120"
-
-
-def test_animals_are_dropped_without_a_total_field():
-    result, _ = _resolve([GOOD], _row(total_field=None))
-    assert result.groups == [{"width": "50"}, {"width": "30"}]
 
 
 def test_prompt_holds_the_cell_the_other_values_and_the_count():
@@ -149,15 +140,9 @@ def test_prompt_holds_the_cell_the_other_values_and_the_count():
 
 @pytest.mark.parametrize(
     "failing, offered",
-    [(["width"], ["animals", "width", "sex"]), (["width", "length"], ["animals", "width", "length", "sex"])],
+    [(["width"], ["width", "sex"]), (["width", "length"], ["width", "length", "sex"])],
 )
-def test_the_tool_offers_animals_and_only_the_size_fields_that_failed(failing, offered):
+def test_the_tool_offers_no_count_and_only_the_size_fields_that_failed(failing, offered):
     _, provider = _resolve([GOOD], _row(failing=failing, length="x"))
     group = provider.tools[0].input_schema["properties"]["groups"]["items"]["properties"]
     assert list(group) == offered
-
-
-def test_a_count_sent_as_text_is_read():
-    result, provider = _resolve([_groups(_group("3", "50"), _group("", "30"))])
-    assert result == GroupSplit("groups", [{"count": 3, "width": "50"}, {"width": "30"}])
-    assert provider.calls == 1

@@ -38,7 +38,7 @@ def test_main_counts_each_kind(tmp_path, monkeypatch, capsys):
     answers = [
         {
             "action": "groups",
-            "groups": [{"animals": 3, "width": "50"}, {"animals": 1, "width": "30"}],
+            "groups": [{"width": "50"}, {"width": "30"}],
         },
         {"action": "one_value", "groups": []},
         {"action": "one_value", "groups": []},
@@ -70,6 +70,6 @@ def test_main_counts_each_kind(tmp_path, monkeypatch, capsys):
     check_group_split.main(["--cases", str(cases)])
 
     out = capsys.readouterr().out
-    assert "clear: 1 of 2 right, 1 called groups" in out
-    assert "negative: 1 of 1 right, 0 called groups" in out
+    assert "clear: 1 of 2 right apart from counts, 1 called groups" in out
+    assert "negative: 1 of 1 right apart from counts, 0 called groups" in out
     assert "never_checked" not in out

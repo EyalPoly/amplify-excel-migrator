@@ -23,6 +23,7 @@ from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS  # n
 from amplify_excel_migrator.agent.resolvers.group_split import GroupSplitResolver  # noqa: E402
 from amplify_excel_migrator.schema import FieldParser  # noqa: E402
 
+COUNT = "count"
 NEVER_CHECKED = "never_checked"  # a row the pipeline would not send to the model
 
 
@@ -43,13 +44,12 @@ def is_correct(drafted: List[Dict[str, Any]], expected: List[Dict[str, Any]]) ->
 def check_case(
     resolver: GroupSplitResolver, parser: FieldParser, fields: List[Dict[str, Any]], case: Dict[str, Any], sheet: str
 ) -> Tuple[str, List[Dict[str, Any]], bool]:
-    """The verdict, the draft a person would see, and whether it is right."""
-    names = {field["name"] for field in fields}
+    """The verdict, the draft a person would see, and whether it is right apart from the counts."""
     row = GroupRow(
         fields=fields,
         cells=case["cells"],
         failing=case["failing"],
-        total_field="count" if "count" in names else None,
+        total_field=COUNT,
         total=case["total"],
     )
     split = resolver.resolve(sheet, row)
@@ -57,7 +57,11 @@ def check_case(
     if split is None or verdict != "groups":
         return verdict, [], case["expected"] is None
     drafted = draft_groups(row, split.groups, parser)[0] if split.groups else []
-    return verdict, drafted, case["expected"] is not None and is_correct(drafted, case["expected"])
+    if case["expected"] is None:
+        return verdict, drafted, False
+    # The person enters the counts, so the model is not judged on them.
+    expected = [{key: value for key, value in group.items() if key != COUNT} for group in case["expected"]]
+    return verdict, drafted, is_correct(drafted, expected)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -99,7 +103,7 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     print()
     for kind, total in seen.items():
-        print(f"{kind}: {right[kind]} of {total} right, {called_groups[kind]} called groups")
+        print(f"{kind}: {right[kind]} of {total} right apart from counts, {called_groups[kind]} called groups")
 
 
 if __name__ == "__main__":

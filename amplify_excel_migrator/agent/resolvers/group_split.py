@@ -1,7 +1,8 @@
 """Group split resolver: does a size cell describe one value, or several groups of animals?
 
-The model only reports what the cell distinguishes. `draft_groups` adds the row's other values, and a person
-saves or corrects the result."""
+The model only reports the sizes and labels the cell distinguishes. It is never asked how many animals each group
+has: on real cells it got the sizes right far more often than the counts, and a wrong count looks believable.
+`draft_groups` adds the row's other values, and a person enters the counts."""
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
@@ -30,17 +31,13 @@ class GroupSplit:
 
 
 def _tool(sub_fields: List[Dict[str, Any]]) -> ToolSpec:
-    properties: Dict[str, Any] = {
-        "animals": {
-            "type": ["integer", "null"],
-            "description": "How many animals are in this group; null when the cell does not say.",
-        }
-    }
-    for field in sub_fields:
-        properties[field["name"]] = {
+    properties = {
+        field["name"]: {
             "type": ["string", "null"],
             "description": f"{FieldParser.expected_format(field)}; null when the cell does not say it.",
         }
+        for field in sub_fields
+    }
     return ToolSpec(
         name="submit_groups",
         description="Say whether the cell is one value or several groups, and list the groups.",
@@ -80,13 +77,10 @@ def _prompt(sheet_name: str, row: GroupRow) -> str:
         "Rules:",
         "- Answer 'one_value' when the cell is a single measurement, even with a unit, a sign or a part name: "
         "'100+', '1.7 מטר' and '95+60 tail' are each one value.",
-        "- Answer 'groups' when the cell gives different sizes for different animals. List every group.",
-        "- animals is the number in that one group, never the row's total. When the cell names a single animal, such "
-        "as 'a male of 65', it is 1. When the cell does not say, it is null.",
-        "- '4 at 110 and 2 at 75' is two groups: animals 4, size '110', and animals 2, size '75'.",
+        "- Answer 'groups' when the cell gives different sizes for different animals. List one group per size.",
         "- Give only what the cell to read says. Use null for everything else, also when another cell says it.",
         "- Copy sizes as written, digits only: '80-90' stays '80-90'. '100+' or 'above 100' is '100'.",
-        "- '3*60' is 3 animals of size 60: animals 3, size '60'.",
+        "- A number of animals is not a size: '3*60' is one group of size '60'. Leave the number of animals out.",
         "Call submit_groups.",
     ]
     return "\n".join(lines)
@@ -95,14 +89,6 @@ def _prompt(sheet_name: str, row: GroupRow) -> str:
 def _as_text(value: Any) -> Any:
     """The model often sends a number as a JSON number although the tool asks for text."""
     return str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
-
-
-def _as_count(value: Any) -> Any:
-    """The reverse slip: a count sent as text."""
-    if isinstance(value, str):
-        text = value.strip()
-        return int(text) if text.isdecimal() else text or None
-    return value
 
 
 class GroupSplitResolver:
@@ -149,7 +135,7 @@ class GroupSplitResolver:
             return GroupSplit(GROUPS, []) if said_groups else None
         if args["action"] == ONE_VALUE:
             return GroupSplit(ONE_VALUE, [])
-        return GroupSplit(GROUPS, [_split_entry(group, row.total_field) for group in args["groups"]])
+        return GroupSplit(GROUPS, [_split_entry(group) for group in args["groups"]])
 
     def _check_groups(self, row: GroupRow, sub_fields: List[Dict[str, Any]], groups: Any) -> Optional[str]:
         if not isinstance(groups, list) or not all(isinstance(group, dict) for group in groups):
@@ -162,17 +148,14 @@ class GroupSplitResolver:
             error = self._check_group(group, by_name, in_row)
             if error:
                 return f"Group {position}: {error}"
-        if not any(name in _split_entry(group, row.total_field) for group in groups for name in row.failing):
+        if not any(name in _split_entry(group) for group in groups for name in row.failing):
             return f"No group has a value for {' or '.join(row.failing)}. Give the values the cell says."
         return None
 
     def _check_group(self, group: Dict[str, Any], by_name: Dict[str, Dict[str, Any]], in_row: set) -> Optional[str]:
-        animals = _as_count(group.get("animals"))
-        if animals is not None and (isinstance(animals, bool) or not isinstance(animals, int) or animals < 1):
-            return f"animals must be a whole number of at least 1, or null (got {animals})."
-        for name, value in _split_entry(group, None).items():
+        for name, value in _split_entry(group).items():
             if name not in by_name:
-                return f"unknown property '{name}'. Use animals, {', '.join(by_name)}."
+                return f"unknown property '{name}'. Use only {', '.join(by_name)}."
             field = by_name[name]
             try:
                 read_value(field, value, self._parser)
@@ -183,13 +166,6 @@ class GroupSplitResolver:
         return None
 
 
-def _split_entry(group: Dict[str, Any], total_field: Optional[str]) -> Dict[str, Any]:
-    entry = {}
-    animals = _as_count(group.get("animals"))
-    if total_field is not None and animals is not None:
-        entry[total_field] = animals
-    for name, value in group.items():
-        value = _as_text(value)
-        if name != "animals" and value is not None and not (isinstance(value, str) and not value.strip()):
-            entry[name] = value
-    return entry
+def _split_entry(group: Dict[str, Any]) -> Dict[str, Any]:
+    texts = {name: _as_text(value) for name, value in group.items()}
+    return {name: text for name, text in texts.items() if text is not None and str(text).strip()}
