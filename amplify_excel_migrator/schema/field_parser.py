@@ -254,7 +254,7 @@ class FieldParser:
                 and field_values[name][0] is not None
             ):
                 try:
-                    totals[name] = self._parse_group_value(field, field_values[name][0])
+                    totals[name] = self.parse_group_value(field, field_values[name][0])
                 except ValueError as e:
                     raise CustomTypeParseError([SubFieldError(name, row[name], str(e))]) from e
         if not totals:
@@ -285,9 +285,9 @@ class FieldParser:
                 continue
             ranges[name] = "-".join(parts)
             if field["type"] in ("Int", "Integer", "Float"):
-                field_values[name] = [self._parse_group_value(field, ranges[name], average_ranges=True)]
+                field_values[name] = [self.parse_group_value(field, ranges[name], average_ranges=True)]
                 continue
-            distinct = {self._parse_group_value(field, part) for part in parts}
+            distinct = {self.parse_group_value(field, part) for part in parts}
             if len(distinct) > 1:
                 raise ValueError(
                     f"'{name}' differs between the {custom_type_name} groups ({ranges[name]}), "
@@ -300,7 +300,7 @@ class FieldParser:
             f"so they were merged into one with mean values ({', '.join(f'{n}: {r}' for n, r in ranges.items())})"
         )
 
-    def _parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
+    def parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
         parsed_value = self.parse_field_input(field, field["name"], value, average_ranges=average_ranges)
         if parsed_value is None:
             raise ValueError(
@@ -362,7 +362,7 @@ class FieldParser:
                         continue
 
                 try:
-                    obj[custom_field_name] = self._parse_group_value(custom_field, value)
+                    obj[custom_field_name] = self.parse_group_value(custom_field, value)
                 except ValueError as e:
                     sub_field_errors.setdefault(
                         custom_field_name, SubFieldError(custom_field_name, row[custom_field_name], str(e))
