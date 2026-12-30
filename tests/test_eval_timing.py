@@ -107,6 +107,9 @@ class _RecordingReviewer:
     def review_upload(self, ready):
         return ("upload", ready)
 
+    def split_groups(self, proposal):
+        return ("groups", proposal)
+
     def answer(self, question, choices=None):
         return ("answer", question) if choices is None else ("answer", question, choices)
 
@@ -129,4 +132,5 @@ def test_delayed_reviewer_sleeps_once_before_each_review_and_returns_the_inner_r
     assert reviewer.review_value_mappings("m") == ("mappings", "m")
     assert reviewer.review_upload({"S": 1}) == ("upload", {"S": 1})
     assert reviewer.answer("q") == ("answer", "q")
-    assert log == [("sleep", 3.0)] * 4
+    assert reviewer.split_groups("g") == ("groups", "g")
+    assert log == [("sleep", 3.0)] * 5

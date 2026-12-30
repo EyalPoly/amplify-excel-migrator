@@ -189,7 +189,7 @@ value. The model also maps each distinct bad cell value (an enum value such as `
 `23-26°`, a malformed time or URL) to one the parser accepts, but only by re-expressing what the cell already
 says: it never produces a number or date the cell doesn't contain, and never clears a cell. A value with no
 valid reading is asked of you instead. A number cell with a unit or word in it is asked of you directly, without
-calling the model. A foreign-key value the model cannot settle (it asked a human, wanted to create the record, gave no
+asking the model for a value, unless it may describe several groups (see [Group form](#group-form-optional)). A foreign-key value the model cannot settle (it asked a human, wanted to create the record, gave no
 answer, or you rejected its mapping) is put to you as a pick among the closest records; you can also type another record's
 name (matched ignoring case and spacing; a name that matches nothing is asked once more, then skipped) or leave it blank
 to skip. Your pick is applied without a second approval, and the same value with the same candidates in another column
@@ -241,6 +241,7 @@ Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_tr
 `Add ... as a new <Model>`: the eval uploads through a mock, so nothing is written (those rows stay failing and are listed in
 `needs_create`) and the score counts the picks in `records_created`. In a real run the same pick creates the record.
 The scripted reviewer approves a foreign-key mapping only when the record is a spelling variant of what the cell says (a similarity of at least 0.85); a record with a different name, or one that adds another person's, is rejected and goes on to the pick, so `uploaded` no longer counts rows linked to a different record. `--pick-first` still takes the first choice by design, so leave it out when you want the rows that need a person counted as such.
+The score's `group_forms` block counts the group forms the model drafted (`drafted`), those it could not draft (`undrafted`) and those left unsaved (`skipped`), and lists each draft. The scripted reviewer saves a draft as it is, dividing the row's total evenly for the counts, and skips a form without a draft.
 The score's `rows` block counts rows by outcome: `uploaded`, `failing` (distinct rows of the last dry run), `waiting_on_human` (questions asked and left unanswered, with their text) and `no_route` (groups the pipeline never asked); the last two may overlap when a row fails for two reasons.
 `scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to
@@ -249,9 +250,39 @@ into the model, because `/v1` cannot set it.
 
 Each run also reports where its time went. `eval_pipeline.py` prints a summary after the score and writes it
 to the output JSON under `timing`: total wall-clock split into time waiting on the model, local work (`build_plan` dry-runs, approvals, upload), `--turn-delay` pacing
-and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `missing_required`, `approval`,
+and other (the parts add up to the total), per-stage totals (inclusive of nested stages, each with the LLM time inside it) (`headers`, `build_plan`, `fk`, `group_split`, `missing_required`, `approval`,
 `final_build_plan`, `upload`), LLM call latency (total, mean, p50, p95, max, slowest calls; the total can exceed the run time when calls overlap, and only the main thread's own time is split, so background calls are never subtracted), token counts, re-asks (a second attempt after the model returned no valid tool call, with the reason for each) and failed calls. Each stage with model calls also shows how many and their mean answer length, and a `Waits` line shows what a person reviewing would have waited: time to the first prompt, and the total and longest gap between prompts. Retries done inside the OpenAI SDK are part of one call's latency. A run that crashes still writes its timing and events to the output file.
 Every event also carries a `ts` (seconds since the run started). Use it to compare models or flow changes by runtime.
+
+#### Group form (optional)
+
+One cell sometimes describes several groups of animals (`3 at 50 and 1 at 30`). With a `GroupSplitResolver`, the
+pipeline asks the model whether such a cell is one value or several groups, and opens a form for the row when it is
+groups:
+
+```python
+pipeline = PreparationPipeline(
+    ..., value_resolver=value_resolver, group_split_resolver=GroupSplitResolver(provider)
+)
+```
+
+It is off without `group_split_resolver`. With it, `value_resolver` is required and your approval handler must
+implement `split_groups(proposal)`.
+
+- **Which cells:** a cell that fails to parse, contains a digit, belongs to a list of custom types (such as
+  `individualGroups.width`), and is in a row whose total (`count`) is not 1. Each row is sent to the model once. A cell
+  the model calls one value goes on to the ordinary value question.
+- **What the form gets:** a `GroupSplitProposal` with the original text, the whole row, the drafted groups, the row as
+  one group, and the shared values that could not be read. The model drafts only the sizes and labels. The counts are
+  blank unless the sheet gives one per group, because the model often got them wrong. Forms open last in each round.
+- **What it returns:** the groups to save, or `None` to skip. The pipeline checks every value and reopens an invalid
+  form up to 3 times with the entered values and the errors. A range inside a group becomes its midpoint. Counts that
+  don't add up to the row's total are allowed.
+- **Where it goes:** the saved groups are written as JSON to the row's `individualGroups` cell, which `migrate` reads
+  too (see [Custom Types](docs/EXCEL_FORMAT_SPECIFICATION.md#custom-types)). A skipped row is listed in `needs_value`.
+
+`scripts/check_group_split.py` runs the model on hand-labelled cells and reports how many it splits correctly, counts
+aside. Its cases file (`scripts/group_split_cases.json`) holds real data and is not committed.
 
 #### Jebadiah foreign-key resolver (optional)
 

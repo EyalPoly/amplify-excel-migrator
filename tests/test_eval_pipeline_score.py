@@ -71,3 +71,27 @@ def test_the_simulated_upload_failure_waits_for_the_sheet_upload():
 
     success, errors, failed = uploader.upload_records([{}] * 5, "Observation", {})
     assert (success, errors, len(failed)) == (3, 2, 2)
+
+
+def test_score_counts_group_forms():
+    def form(row, drafted, outcome):
+        draft = [{"width": 50.0}, {"width": 30.0}] if drafted else [{}, {}]
+        payload = {"row": row, "cells": {"width": "x"}, "drafted_by_model": drafted, "draft": draft}
+        return {"kind": "group_form", "payload": {**payload, "outcome": outcome, "saved": None, "shown": 1}}
+
+    events = [form(2, True, "saved"), form(3, True, "skipped"), form(4, False, "skipped"), {"kind": "report"}]
+
+    forms = score(events, PipelineReport())["group_forms"]
+
+    assert (forms["drafted"], forms["undrafted"], forms["skipped"]) == (2, 1, 2)
+    assert forms["forms"][0] == {
+        "row": 2,
+        "cells": {"width": "x"},
+        "draft": [{"width": 50.0}, {"width": 30.0}],
+        "outcome": "saved",
+    }
+
+
+def test_score_without_group_forms():
+    forms = score([{"kind": "report"}], PipelineReport())["group_forms"]
+    assert forms == {"drafted": 0, "undrafted": 0, "skipped": 0, "forms": []}

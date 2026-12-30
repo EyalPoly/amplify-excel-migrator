@@ -34,6 +34,7 @@ from amplify_excel_migrator.agent.models import (
     ApprovalResult,
     ChangeProposal,
     ColumnRenameProposal,
+    GroupSplitProposal,
 )
 from amplify_excel_migrator.agent.session import AgentSession
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
@@ -43,6 +44,7 @@ from amplify_excel_migrator.data import DataTransformer, InMemoryExcelReader
 from amplify_excel_migrator.data.transformer import normalize_name
 from amplify_excel_migrator.migration import MigrationOrchestrator
 from amplify_excel_migrator.schema import FieldParser
+from amplify_excel_migrator.schema.field_parser import INT_TYPES
 
 
 class GroundTruth:
@@ -109,6 +111,14 @@ def is_spelling_variant(written: Any, record: Any) -> bool:
     return SequenceMatcher(None, normalize_name(written), normalize_name(record)).ratio() >= SPELLING_VARIANT_MIN_RATIO
 
 
+def _with_counts(proposal: GroupSplitProposal) -> List[Dict[str, Any]]:
+    share, extra = divmod(proposal.total or 0, len(proposal.groups))
+    required = [f.name for f in proposal.fields if f.required and f.type in INT_TYPES]
+    return [
+        {**{name: max(1, share + (i < extra)) for name in required}, **group} for i, group in enumerate(proposal.groups)
+    ]
+
+
 class DiscerningReviewer:
     """Approves proposals that look correct, rejects the rest, logging every decision.
 
@@ -120,6 +130,7 @@ class DiscerningReviewer:
       different name needs a person); otherwise approved when non-empty. Invalid enum values are rejected,
       which exercises the agent's re-propose loop.
     - upload: approves every ready sheet so the mock uploader runs.
+    - group forms: a model draft is saved with evenly divided counts; any other form is skipped.
     - questions: answered from the `answers` argument by the field quoted in the question; anything unscripted
       is declined. (The `--answer FIELD=VALUE` flag lives in scripts/eval_pipeline.py.)
     """
@@ -197,6 +208,22 @@ class DiscerningReviewer:
             entry["choices"] = choices
         self.log.append(entry)
         return value
+
+    def split_groups(self, proposal: GroupSplitProposal) -> Optional[List[Dict[str, Any]]]:
+        """Saves a model draft as it is, apart from the counts, which the form leaves to a person: they are divided
+        evenly here so that the row can be uploaded. Without a draft, or after an error, the row is skipped."""
+        saved = None
+        if proposal.drafted_by_model and not proposal.errors:
+            saved = _with_counts(proposal)
+        self.log.append(
+            {
+                "kind": "group_form",
+                "id": f"{proposal.sheet_name}:{proposal.row}",
+                "groups": saved,
+                "decision": "skipped" if saved is None else "saved",
+            }
+        )
+        return saved
 
     def _header_answer(self, sheet: str, header: str, choices: List[str]) -> str:
         """A column is only ever placed where the ground truth says, so --pick-first doesn't apply."""

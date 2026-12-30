@@ -33,3 +33,6 @@ var/
 docs/superpowers/
 
 scripts/.worktrees/
+
+# Real cells for scripts/check_group_split.py
+scripts/group_split_cases.json
