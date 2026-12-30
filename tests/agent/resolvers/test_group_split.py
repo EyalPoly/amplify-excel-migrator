@@ -42,8 +42,8 @@ def _row(total_field="count", failing=("width",), total=4, **cells):
     return GroupRow(fields=FIELDS, cells=cells, failing=list(failing), total_field=total_field, total=total)
 
 
-def _group(animals=None, width=None, length=None, sex=None):
-    return {"animals": animals, "width": width, "length": length, "sex": sex}
+def _group(animals=None, width=None, sex=None, **other):
+    return {"animals": animals, "width": width, "sex": sex, **other}
 
 
 def _groups(*groups):
@@ -67,7 +67,7 @@ def test_groups_are_returned_by_sub_field_name():
 
 
 def test_blank_and_numeric_answers_are_normalised():
-    result, _ = _resolve([_groups(_group(3, 50, length=" "), _group(1, 30.0))])
+    result, _ = _resolve([_groups(_group(3, 50, sex=" "), _group(1, 30.0))])
     assert result == GroupSplit("groups", [{"count": 3, "width": "50"}, {"count": 1, "width": "30.0"}])
 
 
@@ -90,6 +90,8 @@ def test_one_value_is_returned():
         (_groups(_group(True, "50"), _group(1, "30")), "animals must be"),
         (_groups(_group(3), _group(1)), "No group has a value for width"),
         (_groups({"count": 3, "width": "50"}, _group(1, "30")), "unknown property 'count'"),
+        (_groups(_group("three", "50"), _group(1, "30")), "animals must be"),
+        (_groups(_group(3, length="50"), _group(1, length="30")), "unknown property 'length'. Use animals, width, sex"),
         ({"action": "groups"}, "must be a list"),
         (_groups("50", "30"), "must be a list"),
         ({"action": "split", "groups": []}, "action must be"),
@@ -145,7 +147,17 @@ def test_prompt_holds_the_cell_the_other_values_and_the_count():
     assert "Number of animals in the row: not given." in _resolve([GOOD], _row(total=None))[1].messages[0][0].content
 
 
-def test_the_tool_asks_for_animals_instead_of_the_total_field():
-    _, provider = _resolve([GOOD])
+@pytest.mark.parametrize(
+    "failing, offered",
+    [(["width"], ["animals", "width", "sex"]), (["width", "length"], ["animals", "width", "length", "sex"])],
+)
+def test_the_tool_offers_animals_and_only_the_size_fields_that_failed(failing, offered):
+    _, provider = _resolve([GOOD], _row(failing=failing, length="x"))
     group = provider.tools[0].input_schema["properties"]["groups"]["items"]["properties"]
-    assert list(group) == ["animals", "width", "length", "sex"]
+    assert list(group) == offered
+
+
+def test_a_count_sent_as_text_is_read():
+    result, provider = _resolve([_groups(_group("3", "50"), _group("", "30"))])
+    assert result == GroupSplit("groups", [{"count": 3, "width": "50"}, {"width": "30"}])
+    assert provider.calls == 1

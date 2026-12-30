@@ -81,6 +81,9 @@ def _prompt(sheet_name: str, row: GroupRow) -> str:
         "- Answer 'one_value' when the cell is a single measurement, even with a unit, a sign or a part name: "
         "'100+', '1.7 מטר' and '95+60 tail' are each one value.",
         "- Answer 'groups' when the cell gives different sizes for different animals. List every group.",
+        "- animals is the number in that one group, never the row's total. When the cell names a single animal, such "
+        "as 'a male of 65', it is 1. When the cell does not say, it is null.",
+        "- '4 at 110 and 2 at 75' is two groups: animals 4, size '110', and animals 2, size '75'.",
         "- Give only what the cell to read says. Use null for everything else, also when another cell says it.",
         "- Copy sizes as written, digits only: '80-90' stays '80-90'. '100+' or 'above 100' is '100'.",
         "- '3*60' is 3 animals of size 60: animals 3, size '60'.",
@@ -92,6 +95,14 @@ def _prompt(sheet_name: str, row: GroupRow) -> str:
 def _as_text(value: Any) -> Any:
     """The model often sends a number as a JSON number although the tool asks for text."""
     return str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+
+
+def _as_count(value: Any) -> Any:
+    """The reverse slip: a count sent as text."""
+    if isinstance(value, str):
+        text = value.strip()
+        return int(text) if text.isdecimal() else text or None
+    return value
 
 
 class GroupSplitResolver:
@@ -107,7 +118,12 @@ class GroupSplitResolver:
 
     def resolve(self, sheet_name: str, row: GroupRow) -> Optional[GroupSplit]:
         """None when the model gave no usable answer."""
-        sub_fields = [field for field in row.fields if field["name"] != row.total_field]
+        # Offered another size field, a small model files the widths under length.
+        sub_fields = [
+            field
+            for field in row.fields
+            if field["name"] != row.total_field and (field["type"] not in NUMBER_TYPES or field["name"] in row.failing)
+        ]
         # structured_call returns None both for a draft that failed the checks and for no answer at all.
         said_groups = False
 
@@ -151,7 +167,7 @@ class GroupSplitResolver:
         return None
 
     def _check_group(self, group: Dict[str, Any], by_name: Dict[str, Dict[str, Any]], in_row: set) -> Optional[str]:
-        animals = group.get("animals")
+        animals = _as_count(group.get("animals"))
         if animals is not None and (isinstance(animals, bool) or not isinstance(animals, int) or animals < 1):
             return f"animals must be a whole number of at least 1, or null (got {animals})."
         for name, value in _split_entry(group, None).items():
@@ -169,8 +185,9 @@ class GroupSplitResolver:
 
 def _split_entry(group: Dict[str, Any], total_field: Optional[str]) -> Dict[str, Any]:
     entry = {}
-    if total_field is not None and group.get("animals") is not None:
-        entry[total_field] = group["animals"]
+    animals = _as_count(group.get("animals"))
+    if total_field is not None and animals is not None:
+        entry[total_field] = animals
     for name, value in group.items():
         value = _as_text(value)
         if name != "animals" and value is not None and not (isinstance(value, str) and not value.strip()):
