@@ -86,12 +86,12 @@ def _unclaimed_values(allowed: List[str], cell_text: str, in_use: List[Tuple[str
     return [v for v in allowed if v not in claimed and abbreviates(v)]
 
 
-def _numbers(text: str) -> set:
+def numbers(text: str) -> set:
     return {float(n) for n in _NUMBER.findall(text)}
 
 
-def _numbers_in_cell(text: str) -> set:
-    found = _numbers(text)
+def numbers_in_cell(text: str) -> set:
+    found = numbers(text)
     # "19.6.2015" is a date, whose parts are the integers between the dots
     if re.search(r"\d\.\d+\.\d", text):
         found |= {float(n) for n in re.findall(r"\d+", text)}
@@ -217,6 +217,6 @@ class ValueResolver:
 
         if not self._parser.value_fits(field, to_value, in_groups=in_groups):
             return f"'{to_value}' is not a valid {expected}. Give a valid value from the cell, or answer 'ask_human'."
-        if not _numbers(to_value) <= _numbers_in_cell(bad_text):
+        if not numbers(to_value) <= numbers_in_cell(bad_text):
             return "to_value contains a number that is not in the cell. Never invent numbers; answer 'ask_human'."
         return None
