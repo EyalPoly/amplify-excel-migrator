@@ -33,6 +33,7 @@ from amplify_excel_migrator.agent.resolvers.fk_jebadiah import (
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
 from amplify_excel_migrator.agent.resolvers.value import ValueResolver
+from amplify_excel_migrator.agent.schema_provider import build_schema_provider
 from amplify_excel_migrator.agent.timing import TimedProvider, TimingRecorder, format_summary, summarize
 from amplify_excel_migrator.agent.work_ahead import DEFAULT_WORK_AHEAD
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
@@ -49,7 +50,6 @@ from eval_agent_trajectory import (  # sibling script; scripts/ is sys.path[0] w
     build_field_enum_values,
     build_fk_fields,
     build_provider,
-    build_schema_provider,
     load_ground_truth,
     parse_answers,
 )

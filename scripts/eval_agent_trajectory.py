@@ -35,6 +35,7 @@ from amplify_excel_migrator.agent.models import (
     ChangeProposal,
     ColumnRenameProposal,
 )
+from amplify_excel_migrator.agent.schema_provider import build_schema_provider
 from amplify_excel_migrator.agent.session import AgentSession
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.client import AmplifyClient
@@ -263,26 +264,6 @@ class MockUploader:
             ]
             return len(records) - n, n, failed
         return len(records), 0, []
-
-
-def build_schema_provider(client: AmplifyClient, field_parser: FieldParser):
-    enums = client.get_all_enums()
-
-    def schema_provider(model=None):
-        if model:
-            try:
-                parsed = field_parser.parse_model_structure(client.get_model_structure(model))
-            except Exception:
-                return {}
-            parsed = dict(parsed)
-            parsed["enums"] = enums
-            return parsed
-        return {
-            "models": [t.get("name") for t in client.get_all_types()],
-            "enums": enums,
-        }
-
-    return schema_provider, enums
 
 
 def build_fk_fields(client: AmplifyClient, field_parser: FieldParser, model: str) -> Set[str]:
