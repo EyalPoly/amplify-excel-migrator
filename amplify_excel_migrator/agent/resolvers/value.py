@@ -14,7 +14,7 @@ from amplify_excel_migrator.schema import FieldParser
 _ACTIONS = {"map", "ask_human"}
 _NUMBER_TYPES = {"Int", "Integer", "Float"}
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
-_SAYS_NOT_AVAILABLE = {"na", "n/a", "none", "unknown", "-"}
+SAYS_NOT_AVAILABLE = {"na", "n/a", "none", "unknown", "-"}
 
 _SYSTEM = (
     "A value in a spreadsheet cell cannot be imported as its field's type. Your default is 'map': set "
@@ -211,7 +211,7 @@ class ValueResolver:
             if any(part not in allowed for part in parts):
                 return f"to_value must be exactly one of: {', '.join(allowed)}. If none fits, answer 'ask_human'."
             # Mapping to NA blanks what the cell says, which only a person may decide.
-            if "NA" in parts and bad_text.strip().casefold() not in _SAYS_NOT_AVAILABLE:
+            if "NA" in parts and bad_text.strip().casefold() not in SAYS_NOT_AVAILABLE:
                 return "NA would discard what the cell says. Pick the value it means, or answer 'ask_human'."
             return None
 

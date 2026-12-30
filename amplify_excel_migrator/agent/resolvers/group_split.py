@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from amplify_excel_migrator.agent.group_form import GroupRow
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
-from amplify_excel_migrator.agent.resolvers.value import numbers, numbers_in_cell
+from amplify_excel_migrator.agent.resolvers.value import SAYS_NOT_AVAILABLE, numbers, numbers_in_cell
 from amplify_excel_migrator.schema import FieldParser
 from amplify_excel_migrator.schema.field_parser import NUMBER_TYPES
 
@@ -171,4 +171,8 @@ class GroupSplitResolver:
 
 def _split_entry(group: Dict[str, Any]) -> Dict[str, Any]:
     texts = {name: _as_text(value) for name, value in group.items()}
-    return {name: text for name, text in texts.items() if text is not None and str(text).strip()}
+    # A model writes NA for "the cell does not say", which would hide the row's own value for the field.
+    blank = {"", *SAYS_NOT_AVAILABLE}
+    return {
+        name: text for name, text in texts.items() if text is not None and str(text).strip().casefold() not in blank
+    }

@@ -71,6 +71,13 @@ def test_blank_and_numeric_answers_are_normalised():
     assert result == GroupSplit("groups", [{"width": "50"}, {"width": "30.0"}])
 
 
+@pytest.mark.parametrize("nothing", ["NA", "n/a", "Unknown", "none", "-"])
+def test_not_available_is_read_as_not_said(nothing):
+    result, provider = _resolve([_groups(_group("50", sex=nothing), _group("30", sex="Male"))])
+    assert result == GroupSplit("groups", [{"width": "50"}, {"width": "30", "sex": "Male"}])
+    assert provider.calls == 1
+
+
 def test_one_value_is_returned():
     result, provider = _resolve([ONE_VALUE])
     assert result == GroupSplit("one_value", [])
