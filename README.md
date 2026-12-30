@@ -152,7 +152,7 @@ amplify-migrator prepare data.xlsx --output fixed.xlsx --fk-resolver jebadiah
 - **Fixes** come in numbered lists. Answer `all`, `none`, or numbers such as `1,3-5`. Enter alone approves nothing.
 - **Questions** the model can't settle show numbered choices. Enter a number, type a value, or press Enter to skip.
 - **Uploads** need `yes` for each sheet. Adding a missing record, such as a new reporter, is written to Amplify right
-  away, before the upload question, so it needs its own `yes`.
+  away, before the upload question, so it needs its own `yes`. Both questions name the backend from your configuration.
 - **The original workbook is never changed.** The new file holds cell values only, without formatting or formulas. It is
   also saved when you stop with Ctrl+C or the run fails, with the fixes approved so far.
 - With `fill_unknown` on in your configuration, missing required fields are filled as in `migrate`, without a question.

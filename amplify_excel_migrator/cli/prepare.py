@@ -47,8 +47,9 @@ class DryRunUploader:
 class ConfirmingOrchestrator(MigrationOrchestrator):
     """Asks before adding a record, because the pipeline writes it before the upload is reviewed."""
 
-    def __init__(self, *args: Any, dry_run: bool, **kwargs: Any):
+    def __init__(self, *args: Any, backend: str, dry_run: bool, **kwargs: Any):
         super().__init__(*args, **kwargs)
+        self._backend = backend
         self._dry_run = dry_run
         self._declined: Set[Tuple[str, str]] = set()
         self.upload_started = False
@@ -62,7 +63,7 @@ class ConfirmingOrchestrator(MigrationOrchestrator):
         elif (model, name) in self._declined:
             return "you chose not to add it"
         elif not confirmed(
-            f"Add {printable(repr(name))} as a new {model} in Amplify now? It stays even if you skip the upload."
+            f"Add {printable(repr(name))} as a new {model} in {self._backend} now? It stays even if you skip the upload."
         ):
             self._declined.add((model, name))
             return "you chose not to add it"
@@ -223,6 +224,7 @@ def cmd_prepare(args: Any) -> None:
         admin_group_name=config.get("admin_group_name") or SUPER_ADMINS,
     )
     api_endpoint = config_manager.get_or_prompt("api_endpoint", "AWS Amplify API endpoint")
+    print(f"\nBackend: {api_endpoint}" + (" (dry run: nothing is written)" if args.dry_run else ""))
     username = config_manager.get_or_prompt("username", "Admin Username")
     if not auth_provider.authenticate(username, config_manager.prompt_for_value("Admin Password", secret=True)):
         sys.exit(1)
@@ -252,13 +254,14 @@ def cmd_prepare(args: Any) -> None:
         amplify_client=client,
         field_parser=field_parser,
         batch_uploader=DryRunUploader() if args.dry_run else BatchUploader(client),
+        backend=api_endpoint,
         dry_run=args.dry_run,
     )
     pipeline = PreparationPipeline(
         provider=provider,
         orchestrator=orchestrator,
         workbook=workbook,
-        approval_handler=TerminalApprovalHandler(dry_run=args.dry_run),
+        approval_handler=TerminalApprovalHandler(backend=api_endpoint, dry_run=args.dry_run),
         schema_provider=schema_provider,
         event_sink=print_event,
         header_resolver=HeaderResolver(provider),

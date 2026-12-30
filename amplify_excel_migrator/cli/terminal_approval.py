@@ -42,7 +42,8 @@ def parse_selection(answer: str, count: int) -> Optional[Set[int]]:
 
 
 class TerminalApprovalHandler:
-    def __init__(self, dry_run: bool = False):
+    def __init__(self, backend: str, dry_run: bool = False):
+        self._backend = backend
         self._dry_run = dry_run
 
     def review_changes(self, proposal: ChangeProposal) -> ApprovalResult:
@@ -72,7 +73,7 @@ class TerminalApprovalHandler:
         for sheet_name, record_count in plan_summary.items():
             if self._dry_run:
                 print(f"Dry run: {record_count} records of {printable(sheet_name)} are ready. Nothing is uploaded.")
-            elif confirmed(f"Upload {record_count} records of {printable(sheet_name)} to Amplify?"):
+            elif confirmed(f"Upload {record_count} records of {printable(sheet_name)} to {self._backend}?"):
                 selected.add(sheet_name)
         return selected
 

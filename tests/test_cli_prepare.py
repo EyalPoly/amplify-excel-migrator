@@ -181,6 +181,16 @@ def test_approved_fixes_are_uploaded_and_saved_to_a_new_file(cli):
     assert cli.source.read_bytes() == before
 
 
+def test_the_backend_is_named_before_anything_is_written(cli, capsys):
+    cli.model.fk = {"action": "create", "to_value": None}
+
+    cli.call(answers=["all", "1", "yes", "no"])
+
+    assert "Backend: https://example.test/graphql" in capsys.readouterr().out
+    assert "https://example.test/graphql" in cli.asked[2]
+    assert "https://example.test/graphql" in cli.asked[3]
+
+
 def test_enter_at_every_question_uploads_and_saves_nothing(cli, capsys):
     # The rename, the name mapping, and the pick that follows its rejection.
     cli.call(answers=["", "", ""])
