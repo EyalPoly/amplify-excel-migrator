@@ -240,6 +240,23 @@ addresses: [
 ]
 ```
 
+**Multiple instances (JSON in one cell):**
+
+A list of custom types can also be written out in one cell, in a column named just `<field>`. Use it when dash
+notation can't say what you need: a different count per group, a value only some groups have, or a size range
+inside one group.
+
+```
+count | individualGroups
+4     | [{"count": 3, "width": 50, "sex": "BOTH"}, {"count": 1, "width": 30}]
+```
+
+- The cell replaces the row's other columns for that custom type, dotted ones included. It does not replace the row's own `count`, and the two are not compared
+- A blank cell leaves the row to its other columns, so only the rows that need it have to be filled
+- A range inside a group is its midpoint: `"80-90"` → 85. It never splits the group
+- `null`, `""` and a field left out are all blank
+- The row fails when a group has no values, lacks a required field (unless `fill_unknown` is on), has an unknown field, or has a value of the wrong type (including 2.5 for a whole number). Text that is not a JSON list of objects fails too
+
 **Key Points:**
 - Each field of the custom type becomes its own Excel column
 - Use dash notation (`value1 - value2`) to specify multiple instances
@@ -248,7 +265,8 @@ addresses: [
 - A single value is copied into every instance, except a total such as `count`, which is divided between them (see "Dash Notation in Numbers")
 - `<field>` is the model field that holds the custom type, e.g. `individualGroups.stage`
 - Bare names (`stage`, `count`) are also read when the sheet has no `<field>.` columns. A bare name that is also a field of the model (such as `count`) then supplies both
-- Once any `<field>.` column exists, only those columns are read; an unknown sub-field, or a value in a column named just `<field>`, is an error
+- Once any `<field>.` column exists, only those columns are read; an unknown sub-field is an error
+- A value in a column named just `<field>` is an error, unless the field is a list and the value is a JSON list of groups (see above)
 
 ---
 

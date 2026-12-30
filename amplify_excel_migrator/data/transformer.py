@@ -1,5 +1,6 @@
 """Data transformation from Excel rows to Amplify records."""
 
+import json
 import logging
 import re
 from collections import Counter
@@ -190,6 +191,11 @@ class DataTransformer:
 
         if field.get("is_custom_type"):
             custom_type_fields = field.get("custom_type_fields", [])
+            groups = self._groups_in_cell(row_dict.get(field["name"])) if field.get("is_list") else None
+            if groups is not None:
+                return self.field_parser.build_custom_type_from_groups(
+                    groups, custom_type_fields, field["type"], self.fill_unknown
+                )
             columns = self._custom_type_columns(row_dict, field)
             if columns is None:
                 return None
@@ -238,6 +244,19 @@ class DataTransformer:
                     kind="parse",
                 )
             return result
+
+    @staticmethod
+    def _groups_in_cell(cell: Any) -> Optional[List[Dict[str, Any]]]:
+        """The groups a cell writes out as a JSON list of objects, None when it holds anything else."""
+        if not isinstance(cell, str):
+            return None
+        try:
+            groups = json.loads(cell)
+        except ValueError:
+            return None
+        if not isinstance(groups, list) or not groups or not all(isinstance(group, dict) for group in groups):
+            return None
+        return groups
 
     @staticmethod
     def _custom_type_columns(row_dict: Dict, field: Dict[str, Any]) -> Optional[Dict]:

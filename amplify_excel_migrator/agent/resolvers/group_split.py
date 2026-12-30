@@ -7,11 +7,12 @@ has: on real cells it got the sizes right far more often than the counts, and a 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from amplify_excel_migrator.agent.group_form import NUMBER_TYPES, GroupRow, read_value
+from amplify_excel_migrator.agent.group_form import GroupRow
 from amplify_excel_migrator.agent.llm.base import LLMProvider, ToolSpec
 from amplify_excel_migrator.agent.resolvers.base import RESOLVER_MAX_TOKENS, structured_call
 from amplify_excel_migrator.agent.resolvers.value import numbers, numbers_in_cell
 from amplify_excel_migrator.schema import FieldParser
+from amplify_excel_migrator.schema.field_parser import NUMBER_TYPES
 
 ONE_VALUE = "one_value"
 GROUPS = "groups"
@@ -158,8 +159,8 @@ class GroupSplitResolver:
                 return f"unknown property '{name}'. Use only {', '.join(by_name)}."
             field = by_name[name]
             try:
-                read_value(field, value, self._parser)
-            except (ValueError, TypeError):
+                self._parser.read_group_value(field, value)
+            except ValueError:
                 return f"{name} '{value}' is not a valid {FieldParser.expected_format(field)}. Correct it, or use null."
             if field["type"] in NUMBER_TYPES and not numbers(str(value)) <= in_row:
                 return f"{name} '{value}' has a number that is not in the row. Copy the numbers as written."

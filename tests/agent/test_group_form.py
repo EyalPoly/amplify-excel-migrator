@@ -1,7 +1,8 @@
 import pandas as pd
 import pytest
 
-from amplify_excel_migrator.agent.group_form import GroupRow, draft_groups
+from amplify_excel_migrator.agent.group_form import GroupRow, build_proposal, check_answer, draft_groups
+from amplify_excel_migrator.agent.models import GroupFormField
 from amplify_excel_migrator.schema import FieldParser
 
 
@@ -104,3 +105,93 @@ def test_no_split_gives_shared_values_only():
 def test_fields_follow_the_schema_order():
     groups, _ = _draft(_row(2, sex="Male", length=10, width="x"), [{"width": "60", "count": 1}, {"count": 1}])
     assert list(groups[0]) == ["count", "width", "length", "sex"]
+
+
+def _check(answer):
+    return check_answer(FIELDS, "count", answer, FieldParser())
+
+
+def test_answer_is_parsed():
+    groups, errors = _check([{"count": "3", "width": "80-90", "sex": "both"}])
+    assert groups == [{"count": 3, "width": 85.0, "sex": "BOTH"}]
+    assert errors == []
+
+
+@pytest.mark.parametrize("blank", [None, "", "  ", float("nan")])
+def test_blank_values_are_left_out(blank):
+    assert _check([{"count": 1, "width": blank, "sex": blank}]) == ([{"count": 1}], [])
+
+
+@pytest.mark.parametrize(
+    "answer, group, field",
+    [
+        ([], None, None),
+        (None, None, None),
+        ("text", None, None),
+        ([{"count": 1}, {}], 1, None),
+        ([{"count": 1}, "text"], 1, None),
+        ([{"width": 50}], 0, "count"),
+        ([{"count": 1, "width": "tail"}], 0, "width"),
+        ([{"count": 1, "width": "nan"}], 0, "width"),
+        ([{"count": 1, "width": "inf"}], 0, "width"),
+        ([{"count": 1, "width": [1]}], 0, "width"),
+        ([{"count": 1, "width": pd.Timestamp("2025-05-04")}], 0, "width"),
+        ([{"count": "2.5"}], 0, "count"),
+        ([{"count": 2.5}], 0, "count"),
+        ([{"count": "2-3"}], 0, "count"),
+        ([{"count": "inf"}], 0, "count"),
+        ([{"count": True}], 0, "count"),
+        ([{"count": 0}], 0, "count"),
+        ([{"count": "-2"}], 0, "count"),
+        ([{"wdth": 3, "count": 1}], 0, "wdth"),
+    ],
+)
+def test_errors_name_the_group_and_field(answer, group, field):
+    groups, [error] = _check(answer)
+    assert groups == []
+    assert (error.group, error.field) == (group, field)
+    assert error.message
+
+
+def test_all_errors_are_returned_together():
+    _, errors = _check([{"count": 1, "width": "tail"}, {"count": "x", "sex": "neither"}])
+    assert [(e.group, e.field) for e in errors] == [(0, "width"), (1, "count"), (1, "sex")]
+
+
+def test_one_group_is_a_valid_answer():
+    assert _check([{"count": 4}]) == ([{"count": 4}], [])
+
+
+def test_a_model_without_a_total_field_takes_any_whole_number():
+    assert check_answer(FIELDS, None, [{"count": 0}], FieldParser()) == ([{"count": 0}], [])
+
+
+def _proposal(split, **cells):
+    row = _row(4, count=4, width="3 ברוחב 50 ו-1 ברוחב 30", sex="Both", **cells)
+    return build_proposal(
+        "Observation", 12, "individualGroups", {"Width": row.cells["width"]}, {"Count": 4}, row, split, FieldParser()
+    )
+
+
+def test_proposal_holds_the_draft_and_the_single_group():
+    proposal = _proposal([{"width": "50"}, {"width": "30"}])
+    assert proposal.groups == [{"width": 50.0, "sex": "BOTH"}, {"width": 30.0, "sex": "BOTH"}]
+    assert proposal.single_group == {"count": 4, "sex": "BOTH"}
+    assert proposal.drafted_by_model is True
+    assert proposal.fields[0] == GroupFormField("count", "Int", True, [])
+    assert proposal.fields[3].allowed_values == ["NA", "MALE", "FEMALE", "BOTH"]
+    assert (proposal.row, proposal.total, proposal.errors) == (12, 4, [])
+
+
+def test_proposal_without_a_draft():
+    proposal = _proposal([])
+    assert proposal.groups == [{"sex": "BOTH"}] * 2
+    assert proposal.drafted_by_model is False
+
+
+def test_unread_holds_what_either_form_had_to_leave_blank():
+    # one part per group fits the two drafted groups, but not the single one
+    assert _proposal([{"width": "50"}, {"width": "30"}], length="40-50", condition="Alive").unread == {
+        "length": "40-50",
+        "condition": "Alive",
+    }
