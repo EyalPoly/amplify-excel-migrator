@@ -30,7 +30,7 @@ pip install .
 
 ## Usage
 
-The tool has five subcommands:
+The tool has six subcommands:
 
 ### 1. Configure (First Time Setup)
 
@@ -126,6 +126,40 @@ A foreign-key value that differs from exactly one existing record only in capita
 is listed with its row count (`photographer: 'meron segev' → 'Meron Segev' (12 rows)`). If two or more records match,
 the row fails as before. Matching cannot be turned off, so read the list: a case-sensitive code such as `ab1` is linked
 to `AB1` if that is the only match.
+
+### 6. Prepare a Workbook with a Language Model (experimental)
+
+Fix a workbook that `migrate` would reject, approving every fix in the terminal, then upload it. The default model,
+`qwen3.5-text:4b`, is one you build in Ollama with `scripts/make_text_only_model.sh` (see
+[below](#deterministic-preparation-pipeline-experimental)); name any other installed model with `--model`.
+
+```bash
+pip install 'amplify-excel-migrator[agent]'
+
+amplify-migrator prepare                          # the configured workbook
+amplify-migrator prepare data.xlsx --dry-run      # review and save fixes, write nothing to Amplify
+amplify-migrator prepare data.xlsx --output fixed.xlsx --fk-resolver jebadiah
+```
+
+| Option | Meaning |
+|---|---|
+| `--model` | Model name. Default: `qwen3.5-text:4b` |
+| `--base-url` | OpenAI-compatible server. Default: `http://localhost:11434/v1` (Ollama). It must accept `reasoning_effort: none` |
+| `--fk-resolver` | `llm` (default) or `jebadiah`, which matches names with a [local Jebadiah model](#jebadiah-foreign-key-resolver-optional) at `http://localhost:11434` |
+| `--output`, `-o` | Where to save the fixed workbook. Default: `<workbook>_prepared.xlsx` beside the original |
+| `--dry-run` | Reads your backend and lets you review fixes, but never uploads or adds records |
+
+- **Fixes** come in numbered lists. Answer `all`, `none`, or numbers such as `1,3-5`. Enter alone approves nothing.
+- **Questions** the model can't settle show numbered choices. Enter a number, type a value, or press Enter to skip.
+- **Uploads** need `yes` for each sheet. Adding a missing record, such as a new reporter, is written to Amplify right
+  away, before the upload question, so it needs its own `yes`. Both questions name the backend from your configuration.
+- **The original workbook is never changed.** The new file holds cell values only, without formatting or formulas. It is
+  also saved when you stop with Ctrl+C or the run fails, with the fixes approved so far.
+- With `fill_unknown` on in your configuration, missing required fields are filled as in `migrate`, without a question.
+- Cell values and record names are sent to the server in `--base-url`, so they stay on your computer only if it does. If
+  that server needs a key, set `AMPLIFY_MIGRATOR_LLM_API_KEY`.
+
+How the pipeline decides what to propose is described [below](#deterministic-preparation-pipeline-experimental).
 
 ### Programmatic API (advanced)
 
