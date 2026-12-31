@@ -21,6 +21,8 @@ from amplify_excel_migrator.agent.models import (
     GroupFormError,
     GroupFormField,
     GroupSplitProposal,
+    NewRecord,
+    NewRecordProposal,
     ValueMapping,
     ValueMappingProposal,
 )  # noqa: E402
@@ -292,3 +294,22 @@ def test_a_group_form_without_a_draft_or_with_errors_is_skipped(proposal):
     reviewer = _reviewer()
     assert reviewer.split_groups(proposal) is None
     assert reviewer.log[0]["decision"] == "skipped"
+
+
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        ({}, ("skip", None)),
+        ({"pick_first": True}, ("add", None)),
+        ({"pick_first": True, "answers": {"reporter": "Arik"}}, ("use", "Arik")),
+        ({"answers": {"group": "Sharks"}}, ("skip", None)),
+    ],
+)
+def test_new_records_are_decided_as_the_single_question_would_be(settings, expected):
+    reviewer = DiscerningReviewer({}, GroundTruth({}), **settings)
+    record = NewRecord("Reporter:Dana", "Reporter", "Dana", ["Observation.reporter"], 1, None, [])
+
+    decision = reviewer.review_new_records(NewRecordProposal("s", [record]))["Reporter:Dana"]
+
+    assert (decision.action, decision.name) == expected
+    assert reviewer.log[-1]["kind"] == "new_record"

@@ -35,6 +35,8 @@ from amplify_excel_migrator.agent.models import (
     ChangeProposal,
     ColumnRenameProposal,
     GroupSplitProposal,
+    NewRecordDecision,
+    NewRecordProposal,
 )
 from amplify_excel_migrator.agent.schema_provider import build_schema_provider
 from amplify_excel_migrator.agent.session import AgentSession
@@ -130,6 +132,8 @@ class DiscerningReviewer:
       member; for a foreign-key column, only if the record is a spelling variant of what the cell says (a
       different name needs a person); otherwise approved when non-empty. Invalid enum values are rejected,
       which exercises the agent's re-propose loop.
+    - new records: a scripted answer for one of its columns is used as the name; otherwise added with
+      `pick_first` and skipped without it, as the single question would be.
     - upload: approves every ready sheet so the mock uploader runs.
     - group forms: a model draft is saved with evenly divided counts; any other form is skipped.
     - questions: answered from the `answers` argument by the field quoted in the question; anything unscripted
@@ -194,6 +198,19 @@ class DiscerningReviewer:
                 }
             )
         return ApprovalResult(approved_ids=approved, rejected_ids=rejected)
+
+    def review_new_records(self, proposal: NewRecordProposal) -> Dict[str, NewRecordDecision]:
+        decisions = {}
+        for record in proposal.records:
+            fields = {column.rpartition(".")[2] for column in record.columns}
+            name = next((value for field_name, value in self.answers.items() if field_name in fields), None)
+            if name is not None:
+                decision = NewRecordDecision("use", name)
+            else:
+                decision = NewRecordDecision("add" if self.pick_first else "skip")
+            decisions[record.id] = decision
+            self.log.append({"kind": "new_record", "id": record.id, "decision": decision.action, "name": decision.name})
+        return decisions
 
     def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         # Unscripted questions are declined ("") so they surface as unresolved rather than as a guess.

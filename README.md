@@ -151,8 +151,10 @@ amplify-migrator prepare data.xlsx --output fixed.xlsx --fk-resolver jebadiah
 
 - **Fixes** come in numbered lists. Answer `all`, `none`, or numbers such as `1,3-5`. Enter alone approves nothing.
 - **Questions** the model can't settle show numbered choices. Enter a number, type a value, or press Enter to skip.
-- **Uploads** need `yes` for each sheet. Adding a missing record, such as a new reporter, is written to Amplify right
-  away, before the upload question, so it needs its own `yes`. Both questions name the backend from your configuration.
+- **New records** of one model, such as reporters, come in one list. Choose which to add, then which of the rest get
+  another name; the others are skipped. A new record on its own is asked about as a question.
+- **Uploads** need `yes` for each sheet. New records are written to Amplify right away, before the upload question, so
+  they need their own `yes`, one per list. Both questions name the backend from your configuration.
 - **The original workbook is never changed.** The new file holds cell values only, without formatting or formulas. It is
   also saved when you stop with Ctrl+C or the run fails, with the fixes approved so far.
 - With `fill_unknown` on in your configuration, missing required fields are filled as in `migrate`, without a question.
@@ -248,6 +250,19 @@ The model's value and foreign-key mappings for one column are reviewed together,
 (`review_batch`; `1` proposes each on its own), so you see a list to approve per column instead of one prompt per value.
 You approve or reject each mapping of the list; a rejected one goes on to the question you would have been asked
 otherwise, while the approved ones are applied. A required-field default is always proposed on its own.
+
+Values the model judges to be new records are held until the other foreign keys of the round are decided, then reviewed in
+lists of up to `review_batch` per model. This needs an approval handler with `review_new_records(proposal)`; without it, or
+with `review_batch=1`, each is asked about singly. The handler returns a `NewRecordDecision` per record id:
+
+- `add` creates the record.
+- `use` with a `name` writes that name instead. It can be an existing record or one added in the same answer.
+- `skip` leaves the cells as they are and lists the value in `needs_create`.
+
+Nothing is created without `add`. A record left out of the answer, or given a name that matches nothing, gets the single
+question. A name used in several columns of one model is one item. A record on its own, one whose team is unclear, and one
+that needs more than a name are never put in a list.
+
 The model gives no explanation or confidence with a proposal, which keeps its answers short: you judge the old and new value.
 Each answer is capped at 600 output tokens (at least 4000 on `ClaudeProvider`, whose thinking counts against the cap). A cut-off
 answer is asked again once, from scratch, and each cut-off is logged as a warning. If your model needs more, such as a thinking model, pass `max_tokens` to the
@@ -276,6 +291,9 @@ Measure it with `scripts/eval_pipeline.py` (same flags as `scripts/eval_agent_tr
 `needs_create`) and the score counts the picks in `records_created`. In a real run the same pick creates the record.
 The scripted reviewer approves a foreign-key mapping only when the record is a spelling variant of what the cell says (a similarity of at least 0.85); a record with a different name, or one that adds another person's, is rejected and goes on to the pick, so `uploaded` no longer counts rows linked to a different record. `--pick-first` still takes the first choice by design, so leave it out when you want the rows that need a person counted as such.
 The score's `group_forms` block counts the group forms the model drafted (`drafted`), those it could not draft (`undrafted`) and those left unsaved (`skipped`), and lists each draft. The scripted reviewer saves a draft as it is, dividing the row's total evenly for the counts, and skips a form without a draft.
+`foreign_key_prompts` in the score counts the picks and new-record lists a person was shown (mapping proposals are counted
+in `value_mapping_batches`); `new_record_lists` and `new_records_listed` count the lists and their items. The scripted
+reviewer adds every listed record with `--pick-first` and skips it otherwise, unless `--answer` names its column.
 The score's `rows` block counts rows by outcome: `uploaded`, `failing` (distinct rows of the last dry run), `waiting_on_human` (questions asked and left unanswered, with their text) and `no_route` (groups the pipeline never asked); the last two may overlap when a row fails for two reasons.
 `scripts/compare_eval_decisions.py OLD.json NEW.json` lists the FK and value decisions that differ between two runs.
 It uses the local `qwen3.5-text:4b` model by default, with thinking turned off by sending `reasoning_effort: none` to

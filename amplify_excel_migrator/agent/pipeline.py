@@ -18,6 +18,9 @@ from amplify_excel_migrator.agent.models import (
     ApprovalResult,
     ColumnRename,
     ColumnRenameProposal,
+    NewRecord,
+    NewRecordDecision,
+    NewRecordProposal,
     ValueMapping,
     ValueMappingProposal,
 )
@@ -234,6 +237,14 @@ class _PendingMapping:
 
 
 @dataclass
+class _HeldRecord:
+    """A new record waiting for its list, with every failure group of the round that names it."""
+
+    record: NewRecord
+    groups: List[Tuple[str, Dict[str, Any]]]
+
+
+@dataclass
 class _ValueTarget:
     schema_field: Dict[str, Any]
     workbook_column: str
@@ -295,6 +306,10 @@ def _matching_name(answer: str, known: List[str]) -> Optional[str]:
         return answer
     same_spelling = {name for name in known if normalize_name(name) == normalize_name(answer)}
     return same_spelling.pop() if len(same_spelling) == 1 else None
+
+
+def _fk_pick_key(group: Dict[str, Any]) -> Tuple[str, FrozenSet[Tuple[str, str]]]:
+    return str(group["value"]), frozenset((c["name"], c["id"]) for c in group["closest_existing"])
 
 
 def _pick_question(sheet_name: str, group: Dict[str, Any]) -> str:
@@ -379,6 +394,8 @@ class PreparationPipeline:
             raise ValueError("group_split_resolver needs a value_resolver")
         self.review_batch = review_batch
         self._pending: List[_PendingMapping] = []
+        # By model, then by normalized name.
+        self._held_records: Dict[str, Dict[str, _HeldRecord]] = {}
         self.provider = provider
         self.orchestrator = orchestrator
         self.workbook = workbook
@@ -424,6 +441,7 @@ class PreparationPipeline:
         self._created = {}
         self._pending = []
         self._reset_group_splits()
+        self._held_records = {}
         self._work_ahead = WorkAhead(self.work_ahead, self.timing) if self.work_ahead > 0 else None
         try:
             return self._run()
@@ -688,6 +706,9 @@ class PreparationPipeline:
                         unasked_missing.discard((sheet_name, group["column"]))
                         if not unasked_missing:
                             self._queue_ahead(held, sheets, attempted_fk, attempted_value)
+                # Before the last mappings, so that a rejected one can be answered with a name added here.
+                for model in list(self._held_records):
+                    progressed |= self._review_new_records(model, sheets)
                 progressed |= self._flush_mappings()
                 # Last, so that they show the values corrected in this round.
                 progressed |= self._open_group_forms(attempted_value)
@@ -695,6 +716,7 @@ class PreparationPipeline:
                 self._pending = []
                 self._split_rows = {}
                 self._split_drafts = {}
+                self._held_records = {}
                 for future in self._queued.values():
                     future.cancel()
                 self._queued = {}
@@ -800,18 +822,123 @@ class PreparationPipeline:
         )
         if res is not None and res.action == "map":
             return self._apply_fk_map(sheet_name, group, res, sheets)
-        return self._pick_fk(sheet_name, group, sheets, create=res is not None and res.action == "create")
+        create = res is not None and res.action == "create"
+        if create and self.review_batch > 1 and hasattr(self.approval, "review_new_records"):
+            return self._hold_new_record(sheet_name, group, sheets)
+        return self._pick_fk(sheet_name, group, sheets, create=create)
+
+    def _hold_new_record(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
+        """Keep a new record for the list of its model, or settle it now when it can't be on one."""
+        name = normalize_name(group["value"])
+        if (self._related_model(sheet_name, group["column"]), name) in self._created:
+            return True
+        new_record = self._new_record(sheet_name, group)
+        if (
+            new_record is None
+            or _fk_pick_key(group) in self._fk_picks
+            or not self._fk_cells(sheet_name, group, sheets)[1]
+        ):
+            return self._pick_fk(sheet_name, group, sheets, create=True)
+        model, data = new_record
+        held = self._held_records.setdefault(model, {})
+        if name not in held:
+            held[name] = _HeldRecord(
+                NewRecord(
+                    id=f"{model}:{group['value']}",
+                    model=model,
+                    name=str(group["value"]),
+                    columns=[],
+                    rows=0,
+                    team=self._team_name(model, data),
+                    closest_existing=[c["name"] for c in group["closest_existing"]],
+                ),
+                [],
+            )
+        item = held[name]
+        item.groups.append((sheet_name, group))
+        item.record.columns.append(f"{sheet_name}.{group['column']}")
+        item.record.rows += group["count"]
+        return False
+
+    def _team_name(self, model: str, data: Dict[str, Any]) -> Optional[str]:
+        if TEAM_FIELD not in data:
+            return None
+        names = self.orchestrator.lookup_names(self.orchestrator.new_record_shape(model).team_model)
+        return next((name for name, team_id in names.items() if team_id == data[TEAM_FIELD]), str(data[TEAM_FIELD]))
+
+    def _review_new_records(self, model: str, sheets: Dict[str, Any]) -> bool:
+        held = list(self._held_records.pop(model, {}).values())
+        progressed = False
+        for start in range(0, len(held), self.review_batch):
+            progressed |= self._review_new_record_list(model, held[start : start + self.review_batch], sheets)
+        return progressed
+
+    def _review_new_record_list(self, model: str, items: List[_HeldRecord], sheets: Dict[str, Any]) -> bool:
+        # The single question already offers every choice in one step.
+        decisions = self._ask_new_records(model, [item.record for item in items]) if len(items) > 1 else {}
+        undecided = NewRecordDecision("")
+        # Added ones first, so that a name given for another item can be one of them; questions last.
+        order = {"add": 0, "use": 1, "skip": 1}
+        reviewed = [(item, decisions.get(item.record.id, undecided)) for item in items]
+        reviewed.sort(key=lambda pair: order.get(pair[1].action, 2))
+
+        progressed = False
+        for item, decision in reviewed:
+            for sheet_name, group in item.groups:
+                if (model, normalize_name(group["value"])) in self._created:
+                    progressed = True
+                    continue
+                self._record_new_record_pick(sheet_name, group, decision)
+                progressed |= self._pick_fk(sheet_name, group, sheets, create=True)
+        return progressed
+
+    def _record_new_record_pick(self, sheet_name: str, group: Dict[str, Any], decision: NewRecordDecision) -> None:
+        """Answer the single question in advance; without a usable decision it is still asked."""
+        key = _fk_pick_key(group)
+        if decision.action == "add":
+            self._fk_picks[key] = _CREATE
+        elif decision.action == "skip":
+            self._fk_picks[key] = None
+        elif decision.action == "use":
+            known = self._known_names(sheet_name, group["column"], [c["name"] for c in group["closest_existing"]])
+            name = _matching_name((decision.name or "").strip(), known)
+            if name is not None:
+                self._fk_picks[key] = name
+
+    def _ask_new_records(self, model: str, records: List[NewRecord]) -> Dict[str, NewRecordDecision]:
+        summary = f"{len(records)} new {model} records"
+        self.emit(
+            AgentEvent(
+                kind="new_record_proposal", payload={"summary": summary, "records": [dict(vars(r)) for r in records]}
+            )
+        )
+        with self._span("approval"):
+            decisions: Dict[str, NewRecordDecision] = self.approval.review_new_records(
+                NewRecordProposal(summary=summary, records=records)
+            )
+        self.emit(
+            AgentEvent(
+                kind="new_record_review",
+                payload={"summary": summary, "decisions": {key: dict(vars(d)) for key, d in decisions.items()}},
+            )
+        )
+        return decisions
+
+    def _fk_cells(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> Tuple[str, List[Any]]:
+        """The workbook column a foreign-key failure came from and its cells, no cells when it can't be found."""
+        column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
+        if column is None:
+            return "", []
+        return column, _matching_cells(sheets[sheet_name], column, group["value"])
 
     def _pick_fk(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any], create: bool = False) -> bool:
         """Put an unresolved foreign key to the human as a pick among the candidate records."""
         skipped = self._needs_create if create else self._needs_human
-        column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
-        cells = [] if column is None else _matching_cells(sheets[sheet_name], column, group["value"])
-        if column is None or not cells:
+        column, cells = self._fk_cells(sheet_name, group, sheets)
+        if not cells:
             skipped.append(_fk_record(sheet_name, group))
             return False
-        candidates = group["closest_existing"]
-        key = (str(group["value"]), frozenset((c["name"], c["id"]) for c in candidates))
+        key = _fk_pick_key(group)
         if key not in self._fk_picks:
             self._fk_picks[key] = self._ask_fk_pick(sheet_name, group, create)
         pick = self._fk_picks[key]
@@ -956,9 +1083,8 @@ class PreparationPipeline:
         return True
 
     def _apply_fk_map(self, sheet_name: str, group: Dict[str, Any], res: Any, sheets: Dict[str, Any]) -> bool:
-        column = fk_workbook_column(sheets[sheet_name], group["column"], group["value"])
-        cells = [] if column is None else _matching_cells(sheets[sheet_name], column, group["value"])
-        if column is None or not cells:
+        column, cells = self._fk_cells(sheet_name, group, sheets)
+        if not cells:
             return self._pick_fk(sheet_name, group, sheets)
         mapping = ValueMapping(
             id=_mapping_id(sheet_name, column, group["value"], res.to_value),
