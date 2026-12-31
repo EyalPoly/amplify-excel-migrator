@@ -75,6 +75,10 @@ class DelayedReviewer:
         self._sleep(self._delay)
         return self._inner.review_value_mappings(proposal)
 
+    def review_new_records(self, proposal: Any) -> Any:
+        self._sleep(self._delay)
+        return self._inner.review_new_records(proposal)
+
     def review_upload(self, ready: Any) -> Any:
         self._sleep(self._delay)
         return self._inner.review_upload(ready)
@@ -194,8 +198,20 @@ def group_forms(events: List[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def foreign_key_prompts(events: List[Dict[str, Any]]) -> int:
+    """How often a person was asked about unmatched foreign keys, mapping proposals aside: single picks and lists of
+    new records. Also counts the events of older output files, to compare runs."""
+    picks = [
+        e
+        for e in events
+        if e["kind"] == "human_answer" and "matches no record. Pick the one" in e["payload"].get("question", "")
+    ]
+    return len(picks) + sum(1 for e in events if e["kind"] == "new_record_proposal")
+
+
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
     kinds = [e["kind"] for e in events]
+    new_record_lists = [e for e in events if e["kind"] == "new_record_proposal"]
     return {
         "finished": kinds[-1] == "report" if kinds else False,
         "uploaded": report.uploaded,
@@ -209,6 +225,9 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
             "human_answers": kinds.count("human_answer"),
             "dry_runs": kinds.count("dry_run"),
             "upload_attempts": kinds.count("upload_result"),
+            "foreign_key_prompts": foreign_key_prompts(events),
+            "new_record_lists": len(new_record_lists),
+            "new_records_listed": sum(len(e["payload"]["records"]) for e in new_record_lists),
             "records_created": kinds.count("record_created"),
         },
         "group_forms": group_forms(events),

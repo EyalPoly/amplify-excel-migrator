@@ -47,10 +47,19 @@ class DryRunUploader:
 class ConfirmingOrchestrator(MigrationOrchestrator):
     """Asks before adding a record, because the pipeline writes it before the upload is reviewed."""
 
-    def __init__(self, *args: Any, backend: str, dry_run: bool, **kwargs: Any):
+    def __init__(
+        self,
+        *args: Any,
+        backend: str,
+        dry_run: bool,
+        confirmed_records: Optional[Set[Tuple[str, str]]] = None,
+        **kwargs: Any,
+    ):
         super().__init__(*args, **kwargs)
         self._backend = backend
         self._dry_run = dry_run
+        # Filled by the approval handler while the run goes on.
+        self._confirmed = confirmed_records if confirmed_records is not None else set()
         self._declined: Set[Tuple[str, str]] = set()
         self.upload_started = False
         self.upload_result: Optional[MigrationResult] = None
@@ -62,7 +71,7 @@ class ConfirmingOrchestrator(MigrationOrchestrator):
             print(f"Dry run: {name!r} was not added as a new {model}.")
         elif (model, name) in self._declined:
             return "you chose not to add it"
-        elif not confirmed(
+        elif (model, name) not in self._confirmed and not confirmed(
             f"Add {printable(repr(name))} as a new {model} in {self._backend} now? It stays even if you skip the upload."
         ):
             self._declined.add((model, name))
@@ -244,6 +253,7 @@ def cmd_prepare(args: Any) -> None:
     if not workbook.sheet_names():
         sys.exit("❌ No sheet matches a model in the schema.")
 
+    approval = TerminalApprovalHandler(backend=api_endpoint, dry_run=args.dry_run)
     orchestrator = ConfirmingOrchestrator(
         excel_reader=InMemoryExcelReader(workbook.sheets()),
         data_transformer=DataTransformer(
@@ -256,12 +266,13 @@ def cmd_prepare(args: Any) -> None:
         batch_uploader=DryRunUploader() if args.dry_run else BatchUploader(client),
         backend=api_endpoint,
         dry_run=args.dry_run,
+        confirmed_records=approval.confirmed_records,
     )
     pipeline = PreparationPipeline(
         provider=provider,
         orchestrator=orchestrator,
         workbook=workbook,
-        approval_handler=TerminalApprovalHandler(backend=api_endpoint, dry_run=args.dry_run),
+        approval_handler=approval,
         schema_provider=schema_provider,
         event_sink=print_event,
         header_resolver=HeaderResolver(provider),

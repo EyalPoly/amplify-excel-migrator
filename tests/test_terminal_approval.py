@@ -6,6 +6,9 @@ from amplify_excel_migrator.agent.models import (
     ChangeProposal,
     ColumnRename,
     ColumnRenameProposal,
+    NewRecord,
+    NewRecordDecision,
+    NewRecordProposal,
     ProposedChange,
     ValueMapping,
     ValueMappingProposal,
@@ -115,3 +118,69 @@ def test_dry_run_never_asks_to_upload(capsys):
 
 def test_control_and_direction_characters_are_escaped_but_hebrew_is_not():
     assert printable("a\n\x1b[2K\u202eשלום") == "a\\n\\x1b[2K\\u202eשלום"
+
+
+def _new_records(*names, team="Sharks"):
+    records = [NewRecord(f"id-{n}", "Reporter", n, ["Observation.reporter"], 2, team, ["Dan Levin"]) for n in names]
+    return NewRecordProposal(f"{len(names)} new Reporter records", records)
+
+
+def test_new_records_are_added_renamed_or_skipped_in_one_list(capsys):
+    handler = TerminalApprovalHandler("dev")
+    # 1 is added and 4 skipped; 2 gets the name of 1, and the question about 3 is left blank.
+    with _typed("1", "yes", "4", "2", "") as asked:
+        decisions = handler.review_new_records(_new_records("Dana Levi", "Dana Levy", "Omer", "Noa"))
+
+    assert decisions == {
+        "id-Dana Levi": NewRecordDecision("add"),
+        "id-Dana Levy": NewRecordDecision("use", "Dana Levi"),
+        "id-Omer": NewRecordDecision("skip"),
+        "id-Noa": NewRecordDecision("skip"),
+    }
+    assert handler.confirmed_records == {("Reporter", "Dana Levi")}
+    assert "Add 1 new Reporter record(s) to dev now?" in asked.call_args_list[1].args[0]
+    out = capsys.readouterr().out
+    assert "1. 'Dana Levi' (2 row(s), team 'Sharks'). Closest records: Dan Levin" in out
+
+
+def test_enter_adds_no_new_record():
+    handler = TerminalApprovalHandler("dev")
+    with _typed("", "", "", ""):
+        decisions = handler.review_new_records(_new_records("Dana", "Omer", team=None))
+
+    assert {d.action for d in decisions.values()} == {"skip"}
+    assert handler.confirmed_records == set()
+
+
+def test_the_one_record_left_out_of_a_list_is_asked_about():
+    with _typed("1-9", "yes", "Dan Levin") as asked:
+        decisions = TerminalApprovalHandler("dev").review_new_records(_new_records(*(f"P{i}" for i in range(1, 11))))
+
+    assert [d.action for d in decisions.values()] == ["add"] * 9 + ["use"]
+    assert decisions["id-P10"].name == "Dan Levin"
+    assert asked.call_count == 3
+
+
+def test_new_records_can_all_be_skipped_at_once():
+    with _typed("none", "all"):
+        decisions = TerminalApprovalHandler("dev").review_new_records(_new_records("Dana", "Omer"))
+
+    assert {d.action for d in decisions.values()} == {"skip"}
+
+
+def test_new_records_not_confirmed_are_asked_again():
+    handler = TerminalApprovalHandler("dev")
+    with _typed("all", "no", "2", "yes", ""):
+        decisions = handler.review_new_records(_new_records("Dana", "Omer"))
+
+    assert [d.action for d in decisions.values()] == ["skip", "add"]
+    assert handler.confirmed_records == {("Reporter", "Omer")}
+
+
+def test_dry_run_confirms_no_new_record():
+    handler = TerminalApprovalHandler("dev", dry_run=True)
+    with _typed("all"):
+        decisions = handler.review_new_records(_new_records("Dana", "Omer"))
+
+    assert [d.action for d in decisions.values()] == ["add", "add"]
+    assert handler.confirmed_records == set()

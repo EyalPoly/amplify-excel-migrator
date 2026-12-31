@@ -7,6 +7,8 @@ from amplify_excel_migrator.agent.models import (
     ChangeProposal,
     ColumnRenameProposal,
     GroupSplitProposal,
+    NewRecordDecision,
+    NewRecordProposal,
     ValueMappingProposal,
 )
 
@@ -42,6 +44,13 @@ class ApprovalHandler(Protocol):
         pipeline has a `group_split_resolver`."""
         ...
 
+    def review_new_records(self, proposal: NewRecordProposal) -> Dict[str, NewRecordDecision]:
+        """Block until the human decides on each new record; return the decisions by record id.
+
+        "use" may name an existing record or one added in the same answer. A record left out, or given a name that
+        matches nothing, is asked about with `answer`. Optional: without this method every one is."""
+        ...
+
 
 class RecordingApprovalHandler:
     """Test double: returns scripted decisions and records what it was asked."""
@@ -54,6 +63,7 @@ class RecordingApprovalHandler:
         value_mapping_results: Optional[List[ApprovalResult]] = None,
         answers: Optional[List[str]] = None,
         group_answers: Optional[List[Optional[List[Dict[str, Any]]]]] = None,
+        new_record_results: Optional[List[Dict[str, NewRecordDecision]]] = None,
     ):
         self._change_results = list(change_results)
         self._upload_selections = list(upload_selections)
@@ -61,10 +71,12 @@ class RecordingApprovalHandler:
         self._value_mapping_results = list(value_mapping_results or [])
         self._answers = list(answers or [])
         self._group_answers = list(group_answers or [])
+        self._new_record_results = list(new_record_results or [])
         self.seen_proposals: List[ChangeProposal] = []
         self.seen_upload_summaries: List[Dict[str, int]] = []
         self.seen_rename_proposals: List[ColumnRenameProposal] = []
         self.seen_value_mapping_proposals: List[ValueMappingProposal] = []
+        self.seen_new_record_proposals: List[NewRecordProposal] = []
         self.seen_questions: List[str] = []
         self.seen_group_proposals: List[GroupSplitProposal] = []
         self.seen_choices: List[Optional[List[str]]] = []
@@ -84,6 +96,10 @@ class RecordingApprovalHandler:
     def review_value_mappings(self, proposal: ValueMappingProposal) -> ApprovalResult:
         self.seen_value_mapping_proposals.append(proposal)
         return self._value_mapping_results.pop(0)
+
+    def review_new_records(self, proposal: NewRecordProposal) -> Dict[str, NewRecordDecision]:
+        self.seen_new_record_proposals.append(proposal)
+        return self._new_record_results.pop(0)
 
     def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         self.seen_questions.append(question)

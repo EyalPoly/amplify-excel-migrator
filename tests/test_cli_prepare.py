@@ -239,6 +239,41 @@ def test_a_declined_new_record_is_not_added(cli, capsys):
     assert "you chose not to add it" in capsys.readouterr().out
 
 
+def _two_new_reporters(cli):
+    cli.model.fk = {"action": "create", "to_value": None}
+    cli.write(
+        {"Observation": pd.DataFrame({"code": ["a", "b"], "count": [3, 4], "reporter": ["Dana Levy", "Noa Coen"]})}
+    )
+
+
+def test_a_list_of_new_records_needs_one_yes(cli):
+    _two_new_reporters(cli)
+
+    cli.call(answers=["all", "yes", "no"])
+
+    assert cli.backend.uploads == [("Reporter", [{"name": "Dana Levy"}]), ("Reporter", [{"name": "Noa Coen"}])]
+    assert "https://example.test/graphql" in cli.asked[1]
+
+
+def test_a_new_record_can_be_corrected_in_the_list(cli):
+    _two_new_reporters(cli)
+
+    cli.call(answers=["1", "yes", "Noa Cohen", "yes"])
+
+    (_, reporters), (_, observations) = cli.backend.uploads
+    assert reporters == [{"name": "Dana Levy"}]
+    assert [o["reporterId"] for o in observations] == ["new-Dana Levy", "r-2"]
+
+
+def test_dry_run_adds_none_of_a_list(cli, capsys):
+    _two_new_reporters(cli)
+
+    cli.call("--dry-run", answers=["all"])
+
+    assert cli.backend.uploads == []
+    assert capsys.readouterr().out.count("was not added as a new Reporter") == 2
+
+
 @pytest.mark.parametrize("stop, code", [(KeyboardInterrupt(), 130), (EOFError(), 130)])
 def test_stopping_saves_the_fixes_approved_so_far(cli, stop, code):
     with pytest.raises(SystemExit) as exit_info:

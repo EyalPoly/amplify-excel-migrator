@@ -103,6 +103,29 @@ class GroupSplitProposal:
 
 
 @dataclass
+class NewRecord:
+    id: str
+    model: str
+    name: str
+    columns: List[str]  # every "Sheet.column" that holds the name
+    rows: int
+    team: Optional[str]  # None when the model has no team
+    closest_existing: List[str]
+
+
+@dataclass
+class NewRecordProposal:
+    summary: str
+    records: List[NewRecord]
+
+
+@dataclass
+class NewRecordDecision:
+    action: str  # "add", "use" another record's `name`, or "skip"
+    name: Optional[str] = None
+
+
+@dataclass
 class AgentEvent:
     """A trajectory record. `kind` is an open label chosen by the emitter, not a closed set —
     sinks must tolerate kinds they don't know."""

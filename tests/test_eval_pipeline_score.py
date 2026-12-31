@@ -95,3 +95,18 @@ def test_score_counts_group_forms():
 def test_score_without_group_forms():
     forms = score([{"kind": "report"}], PipelineReport())["group_forms"]
     assert forms == {"drafted": 0, "undrafted": 0, "skipped": 0, "forms": []}
+
+
+def test_score_counts_foreign_key_prompts_as_picks_and_lists():
+    events = [
+        {
+            "kind": "human_answer",
+            "payload": {"question": "Sheet 'O': 'x' in 'r' (1 row(s)) matches no record. Pick the one"},
+        },
+        {"kind": "human_answer", "payload": {"question": "What value should fill it?"}},
+        {"kind": "new_record_proposal", "payload": {"records": [{}, {}, {}]}},
+    ]
+
+    counts = score(events, PipelineReport())["counts"]
+
+    assert (counts["foreign_key_prompts"], counts["new_record_lists"], counts["new_records_listed"]) == (2, 1, 3)

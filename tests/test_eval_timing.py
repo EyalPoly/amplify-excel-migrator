@@ -104,6 +104,9 @@ class _RecordingReviewer:
     def review_value_mappings(self, proposal):
         return ("mappings", proposal)
 
+    def review_new_records(self, proposal):
+        return ("new records", proposal)
+
     def review_upload(self, ready):
         return ("upload", ready)
 
@@ -130,7 +133,8 @@ def test_delayed_reviewer_sleeps_once_before_each_review_and_returns_the_inner_r
 
     assert reviewer.review_renames("p") == ("renames", "p")
     assert reviewer.review_value_mappings("m") == ("mappings", "m")
+    assert reviewer.review_new_records("n") == ("new records", "n")
     assert reviewer.review_upload({"S": 1}) == ("upload", {"S": 1})
     assert reviewer.answer("q") == ("answer", "q")
     assert reviewer.split_groups("g") == ("groups", "g")
-    assert log == [("sleep", 3.0)] * 5
+    assert log == [("sleep", 3.0)] * 6
