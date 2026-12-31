@@ -4,6 +4,9 @@ are faked: the pipeline, resolvers, orchestrator, transformer and uploader are t
 import json
 import logging
 import sys
+import threading
+import time
+import urllib.request
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -443,3 +446,116 @@ def test_jebadiah_is_checked_first():
         pytest.raises(SystemExit, match="no Ollama"),
     ):
         prepare.build_fk_resolver("jebadiah", provider=None)
+
+
+class _Page(threading.Thread):
+    """Answers the review server by kind of question, until the run ends."""
+
+    def __init__(self, link, answers):
+        super().__init__(daemon=True)
+        port, _, self.token = link.partition("connect=")[2].partition(".")
+        self.url, self.answers = f"http://127.0.0.1:{port}", answers
+        self.seen, self.result = [], None
+        self.start()
+
+    def _send(self, path, body=None):
+        headers = {"Origin": "https://app.test", "Authorization": f"Bearer {self.token}"}
+        data = json.dumps(body).encode() if body else None
+        with urllib.request.urlopen(urllib.request.Request(self.url + path, data, headers), timeout=5) as response:
+            text = response.read()
+        return json.loads(text) if text else None
+
+    def run(self):
+        while self.result is None:
+            state = self._send("/state")
+            self.result = state["result"]
+            if request := state["request"]:
+                self.seen.append(request)
+                self._send("/answer", {"id": request["id"], "answer": self.answers[request["kind"]](request)})
+            time.sleep(0.01)
+
+
+APPROVE_ALL = {
+    "approve": lambda r: {"approved": [item["id"] for item in r["items"]]},
+    "upload": lambda r: {"sheets": [sheet["name"] for sheet in r["sheets"]]},
+    "new_records": lambda r: {
+        "decisions": {record["id"]: {"action": "add", "name": None} for record in r["proposal"]["records"]}
+    },
+}
+
+
+@pytest.fixture
+def web(cli):
+    """Runs `prepare --web` with a page that answers; anything asked in the terminal must be in `typed`."""
+
+    def call(*args, answers=APPROVE_ALL, typed=("https://app.test",)):
+        pages = []
+
+        class Handler(prepare.WebApprovalHandler):
+            def __init__(self, *handler_args, **kwargs):
+                super().__init__(*handler_args, **kwargs)
+                pages.append(_Page(self.link, answers))
+
+        with patch.object(prepare, "WebApprovalHandler", Handler):
+            cli.call("--web", *args, answers=typed)
+        pages[0].join(5)
+        return pages[0]
+
+    return call
+
+
+def test_web_review_uploads_the_approved_fixes_and_reports_back(cli, web):
+    page = web()
+
+    [(model, records)] = cli.backend.uploads
+    assert (model, [r["reporterId"] for r in records]) == ("Observation", ["r-1", "r-2"])
+    assert [r["kind"] for r in page.seen] == ["approve", "approve", "upload"]
+    assert page.result == {
+        "error": None,
+        "uploaded": 2,
+        "failing_rows": 0,
+        "unresolved": [],
+        "saved_to": str(cli.prepared),
+    }
+
+
+def test_the_app_address_is_asked_once(web):
+    web()
+    web(typed=("yes",))  # only the overwrite question
+
+
+def test_web_review_adds_a_list_of_new_records_without_a_second_question(cli, web):
+    _two_new_reporters(cli)
+    page = web(answers={**APPROVE_ALL, "upload": lambda r: {"sheets": []}})
+
+    assert [model for model, _ in cli.backend.uploads] == ["Reporter", "Reporter"]
+    assert [r["kind"] for r in page.seen] == ["new_records", "upload"]
+
+
+def test_web_dry_run_writes_nothing(cli, web):
+    _two_new_reporters(cli)
+    page = web("--dry-run")
+
+    assert cli.backend.uploads == []
+    assert [r["kind"] for r in page.seen] == ["new_records"]
+
+
+def test_a_failed_run_is_reported_to_the_page(cli, web, capsys):
+    cli.model.error = RuntimeError("model not found")
+    pages = []
+    original = _Page.__init__
+
+    def remember(self, *args):
+        pages.append(self)
+        original(self, *args)
+
+    with patch.object(_Page, "__init__", remember), pytest.raises(SystemExit):
+        web()
+    pages[0].join(5)
+    assert "model not found" in pages[0].result["error"]
+    assert "No sheet was uploaded" in pages[0].result["error"]
+
+
+def test_an_unsafe_app_address_stops_before_the_run(cli):
+    with pytest.raises(SystemExit, match="must start with https"):
+        cli.call("--web", answers=["http://app.test"])

@@ -521,6 +521,9 @@ def main():
     prepare_parser.add_argument(
         "--dry-run", action="store_true", help="Review and save fixes without writing anything to Amplify"
     )
+    prepare_parser.add_argument(
+        "--web", action="store_true", help="Review in the app's Import review page instead of the terminal"
+    )
     prepare_parser.set_defaults(func=cmd_prepare)
 
     export_parser = subparsers.add_parser("export-schema", help="Export GraphQL schema to Excel reference workbook")

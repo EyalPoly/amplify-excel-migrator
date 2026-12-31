@@ -148,6 +148,7 @@ amplify-migrator prepare data.xlsx --output fixed.xlsx --fk-resolver jebadiah
 | `--fk-resolver` | `llm` (default) or `jebadiah`, which matches names with a [local Jebadiah model](#jebadiah-foreign-key-resolver-optional) at `http://localhost:11434` |
 | `--output`, `-o` | Where to save the fixed workbook. Default: `<workbook>_prepared.xlsx` beside the original |
 | `--dry-run` | Reads your backend and lets you review fixes, but never uploads or adds records |
+| `--web` | Review in the app instead of the terminal. See [below](#review-in-the-app) |
 
 - **Fixes** come in numbered lists. Answer `all`, `none`, or numbers such as `1,3-5`. Enter alone approves nothing.
 - **Questions** the model can't settle show numbered choices. Enter a number, type a value, or press Enter to skip.
@@ -161,6 +162,23 @@ amplify-migrator prepare data.xlsx --output fixed.xlsx --fk-resolver jebadiah
 - With `fill_unknown` on in your configuration, missing required fields are filled as in `migrate`, without a question.
 - Cell values and record names are sent to the server in `--base-url`, so they stay on your computer only if it does. If
   that server needs a key, set `AMPLIFY_MIGRATOR_LLM_API_KEY`.
+
+#### Review in the app
+
+With `--web`, the run still starts in the terminal, where you type your password, but every question appears on the
+MECO app's **Import review** page, which only super admins can open:
+
+```bash
+amplify-migrator prepare data.xlsx --web
+```
+
+- The first time, you are asked for the app's address. It is saved as `app_url` in your configuration.
+- Open the printed link in a browser on the same computer, and keep the terminal open. Your browser may ask whether the
+  app can connect to your computer; allow it. Safari may block such connections; use Chrome, Edge or Firefox.
+- The page also shows the [group form](#group-form-optional), which the terminal does not have.
+- The workbook's values go straight from this computer to your browser, not through the app's server. The page can only
+  be reached from this computer, by the app's address, with the secret in the link. The secret ends with the run, so
+  don't share the link while it goes on.
 
 How the pipeline decides what to propose is described [below](#deterministic-preparation-pipeline-experimental).
 

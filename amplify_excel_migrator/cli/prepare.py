@@ -1,11 +1,12 @@
-"""The `prepare` command: run the LLM pipeline on a workbook with a person approving every fix in the terminal."""
+"""The `prepare` command: run the LLM pipeline on a workbook with a person approving every fix, in the terminal or the
+app's Import review page."""
 
 import logging
 import os
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -16,12 +17,14 @@ from amplify_excel_migrator.agent.models import AgentEvent
 from amplify_excel_migrator.agent.pipeline import PipelineReport, PreparationPipeline
 from amplify_excel_migrator.agent.resolvers.fk import FkResolver
 from amplify_excel_migrator.agent.resolvers.fk_jebadiah import JebadiahClient, JebadiahFkResolver, JebadiahUnavailable
+from amplify_excel_migrator.agent.resolvers.group_split import GroupSplitResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
 from amplify_excel_migrator.agent.resolvers.value import ValueResolver
 from amplify_excel_migrator.agent.schema_provider import build_schema_provider
 from amplify_excel_migrator.agent.workbook import WorkbookEditor
 from amplify_excel_migrator.cli.terminal_approval import TerminalApprovalHandler, confirmed, printable
+from amplify_excel_migrator.cli.web_approval import WebApprovalHandler, app_origin
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import SUPER_ADMINS, ConfigManager
 from amplify_excel_migrator.data import DataTransformer, ExcelReader, InMemoryExcelReader
@@ -53,6 +56,7 @@ class ConfirmingOrchestrator(MigrationOrchestrator):
         backend: str,
         dry_run: bool,
         confirmed_records: Optional[Set[Tuple[str, str]]] = None,
+        confirm: Callable[[str], bool] = confirmed,
         **kwargs: Any,
     ):
         super().__init__(*args, **kwargs)
@@ -60,6 +64,7 @@ class ConfirmingOrchestrator(MigrationOrchestrator):
         self._dry_run = dry_run
         # Filled by the approval handler while the run goes on.
         self._confirmed = confirmed_records if confirmed_records is not None else set()
+        self._confirm = confirm
         self._declined: Set[Tuple[str, str]] = set()
         self.upload_started = False
         self.upload_result: Optional[MigrationResult] = None
@@ -71,7 +76,7 @@ class ConfirmingOrchestrator(MigrationOrchestrator):
             print(f"Dry run: {name!r} was not added as a new {model}.")
         elif (model, name) in self._declined:
             return "you chose not to add it"
-        elif (model, name) not in self._confirmed and not confirmed(
+        elif (model, name) not in self._confirmed and not self._confirm(
             f"Add {printable(repr(name))} as a new {model} in {self._backend} now? It stays even if you skip the upload."
         ):
             self._declined.add((model, name))
@@ -159,11 +164,12 @@ def print_event(event: AgentEvent) -> None:
                 print(f"  {link['column']}: {link['value']!r} → {link['record_name']!r} ({link['rows']} row(s))")
 
 
-def save_result(original: Sheets, workbook: WorkbookEditor, target: Path) -> None:
+def save_result(original: Sheets, workbook: WorkbookEditor, target: Path) -> Optional[Path]:
+    """Where the fixed workbook is, None when nothing changed."""
     edited = workbook.sheets()
     if all(df.equals(original[name]) for name, df in edited.items()):
         print("\nNo fixes were applied, so no file was saved.")
-        return
+        return None
     result = WorkbookEditor({name: edited.get(name, df) for name, df in original.items()})
     try:
         result.save(target)
@@ -174,6 +180,7 @@ def save_result(original: Sheets, workbook: WorkbookEditor, target: Path) -> Non
         result.save(fallback)
         target = fallback
     print(f"\n📁 Fixed workbook saved to: {target}")
+    return target
 
 
 def _unresolved_lines(report: PipelineReport) -> List[str]:
@@ -206,6 +213,17 @@ def print_report(report: PipelineReport, result: Optional[MigrationResult]) -> N
     print("=" * 60)
 
 
+def resolve_app_url(config_manager: ConfigManager) -> str:
+    app_url = config_manager.get_or_prompt("app_url", "Address of the app, such as https://app.example.org")
+    try:
+        app_origin(app_url)
+    except ValueError as error:
+        sys.exit(f"❌ {error}")
+    if not config_manager.get("app_url"):
+        config_manager.update({"app_url": app_url})
+    return app_url
+
+
 def cmd_prepare(args: Any) -> None:
     config_manager = ConfigManager()
     config = config_manager.load()
@@ -223,6 +241,7 @@ def cmd_prepare(args: Any) -> None:
     excel_path = args.workbook or config_manager.get_or_prompt("excel_path", "Excel file path", "data.xlsx")
     original = read_workbook(excel_path)
     target = resolve_output(excel_path, args.output)
+    app_url = resolve_app_url(config_manager) if args.web else None
     provider = build_provider(args.model, args.base_url)
     fk_resolver = build_fk_resolver(args.fk_resolver, provider)
 
@@ -253,7 +272,14 @@ def cmd_prepare(args: Any) -> None:
     if not workbook.sheet_names():
         sys.exit("❌ No sheet matches a model in the schema.")
 
-    approval = TerminalApprovalHandler(backend=api_endpoint, dry_run=args.dry_run)
+    web = WebApprovalHandler(app_url, backend=api_endpoint, dry_run=args.dry_run) if app_url else None
+    approval = web or TerminalApprovalHandler(backend=api_endpoint, dry_run=args.dry_run)
+
+    def on_event(event: AgentEvent) -> None:
+        print_event(event)
+        if web:
+            web.on_event(event)
+
     orchestrator = ConfirmingOrchestrator(
         excel_reader=InMemoryExcelReader(workbook.sheets()),
         data_transformer=DataTransformer(
@@ -267,6 +293,7 @@ def cmd_prepare(args: Any) -> None:
         backend=api_endpoint,
         dry_run=args.dry_run,
         confirmed_records=approval.confirmed_records,
+        confirm=web.confirm if web else confirmed,
     )
     pipeline = PreparationPipeline(
         provider=provider,
@@ -274,32 +301,59 @@ def cmd_prepare(args: Any) -> None:
         workbook=workbook,
         approval_handler=approval,
         schema_provider=schema_provider,
-        event_sink=print_event,
+        event_sink=on_event,
         header_resolver=HeaderResolver(provider),
         fk_resolver=fk_resolver,
         missing_required_resolver=MissingRequiredResolver(provider),
         value_resolver=ValueResolver(provider),
+        group_split_resolver=GroupSplitResolver(provider) if web else None,
     )
 
+    def stop_early(message: str, code: int) -> NoReturn:
+        outcome = _stopped_early(message, orchestrator)
+        saved = save_result(original, workbook, target)
+        if web:
+            web.finish(
+                {
+                    "error": f"{message} {outcome}",
+                    "uploaded": None,
+                    "failing_rows": None,
+                    "unresolved": [],
+                    "saved_to": saved and str(saved),
+                }
+            )
+        sys.exit(code)
+
     print("\n🔎 Checking the workbook. Press Ctrl+C to stop; approved fixes are saved.")
+    if web:
+        print(f"\n🔗 Review the fixes in the app. Keep this window open and don't share the link:\n{web.link}")
     try:
         report = pipeline.run()
     except (KeyboardInterrupt, EOFError):
-        _stopped_early("Stopped.", orchestrator)
-        save_result(original, workbook, target)
-        sys.exit(130)
+        stop_early("Stopped.", 130)
     except Exception as error:
         logging.getLogger(__name__).debug("The pipeline failed", exc_info=True)
-        _stopped_early(f"The run failed: {type(error).__name__}: {error}", orchestrator)
-        save_result(original, workbook, target)
-        sys.exit(1)
+        stop_early(f"The run failed: {type(error).__name__}: {error}", 1)
     print_report(report, orchestrator.upload_result)
-    save_result(original, workbook, target)
+    saved = save_result(original, workbook, target)
+    if web:
+        web.finish(
+            {
+                "error": None,
+                "uploaded": report.uploaded,
+                "failing_rows": report.failing_rows,
+                "unresolved": _unresolved_lines(report),
+                "saved_to": saved and str(saved),
+            }
+        )
 
 
-def _stopped_early(message: str, orchestrator: ConfirmingOrchestrator) -> None:
+def _stopped_early(message: str, orchestrator: ConfirmingOrchestrator) -> str:
     print(f"\n❌ {message}")
     if orchestrator.upload_started:
-        print("⚠️  The upload had already started, so some records may be in Amplify.")
+        outcome = "The upload had already started, so some records may be in Amplify."
+        print(f"⚠️  {outcome}")
     else:
-        print("No sheet was uploaded.")
+        outcome = "No sheet was uploaded."
+        print(outcome)
+    return outcome
