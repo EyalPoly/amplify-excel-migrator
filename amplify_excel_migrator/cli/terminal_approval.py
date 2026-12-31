@@ -112,10 +112,11 @@ class TerminalApprovalHandler:
                 self.confirmed_records |= {(records[n - 1].model, records[n - 1].name) for n in added}
                 break
 
-        renamed: Set[int] = set()
-        if len(added) < len(records):
-            renamed = self._select(
-                "Use another name for which? The rest are skipped. (all/none/numbers) [none]: ", len(records)
+        skipped: Set[int] = set()
+        # A single one left goes straight to its question, where Enter skips it.
+        if len(records) - len(added) > 1:
+            skipped = self._select(
+                "Skip which of the rest? You are asked about the others. (all/none/numbers) [none]: ", len(records)
             )
 
         added_names = [records[n - 1].name for n in sorted(added)]
@@ -125,7 +126,7 @@ class TerminalApprovalHandler:
                 decisions[record.id] = NewRecordDecision("add")
                 continue
             name = ""
-            if number in renamed:
+            if number not in skipped:
                 choices = list(dict.fromkeys([*record.closest_existing, *added_names]))
                 name = self.answer(f"Which name should replace {record.name!r}?", choices)
             decisions[record.id] = NewRecordDecision("use", name) if name else NewRecordDecision("skip")

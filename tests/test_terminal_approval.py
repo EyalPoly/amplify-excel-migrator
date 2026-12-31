@@ -127,8 +127,8 @@ def _new_records(*names, team="Sharks"):
 
 def test_new_records_are_added_renamed_or_skipped_in_one_list(capsys):
     handler = TerminalApprovalHandler("dev")
-    # 1 is added; 2 and 3 get another name, 3 is then left blank.
-    with _typed("1", "yes", "2,3", "2", "") as asked:
+    # 1 is added and 4 skipped; 2 gets the name of 1, and the question about 3 is left blank.
+    with _typed("1", "yes", "4", "2", "") as asked:
         decisions = handler.review_new_records(_new_records("Dana Levi", "Dana Levy", "Omer", "Noa"))
 
     assert decisions == {
@@ -145,11 +145,27 @@ def test_new_records_are_added_renamed_or_skipped_in_one_list(capsys):
 
 def test_enter_adds_no_new_record():
     handler = TerminalApprovalHandler("dev")
-    with _typed("", ""):
+    with _typed("", "", "", ""):
         decisions = handler.review_new_records(_new_records("Dana", "Omer", team=None))
 
     assert {d.action for d in decisions.values()} == {"skip"}
     assert handler.confirmed_records == set()
+
+
+def test_the_one_record_left_out_of_a_list_is_asked_about():
+    with _typed("1-9", "yes", "Dan Levin") as asked:
+        decisions = TerminalApprovalHandler("dev").review_new_records(_new_records(*(f"P{i}" for i in range(1, 11))))
+
+    assert [d.action for d in decisions.values()] == ["add"] * 9 + ["use"]
+    assert decisions["id-P10"].name == "Dan Levin"
+    assert asked.call_count == 3
+
+
+def test_new_records_can_all_be_skipped_at_once():
+    with _typed("none", "all"):
+        decisions = TerminalApprovalHandler("dev").review_new_records(_new_records("Dana", "Omer"))
+
+    assert {d.action for d in decisions.values()} == {"skip"}
 
 
 def test_new_records_not_confirmed_are_asked_again():

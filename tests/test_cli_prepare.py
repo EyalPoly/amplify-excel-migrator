@@ -258,7 +258,7 @@ def test_a_list_of_new_records_needs_one_yes(cli):
 def test_a_new_record_can_be_corrected_in_the_list(cli):
     _two_new_reporters(cli)
 
-    cli.call(answers=["1", "yes", "2", "Noa Cohen", "yes"])
+    cli.call(answers=["1", "yes", "Noa Cohen", "yes"])
 
     (_, reporters), (_, observations) = cli.backend.uploads
     assert reporters == [{"name": "Dana Levy"}]

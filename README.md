@@ -151,8 +151,9 @@ amplify-migrator prepare data.xlsx --output fixed.xlsx --fk-resolver jebadiah
 
 - **Fixes** come in numbered lists. Answer `all`, `none`, or numbers such as `1,3-5`. Enter alone approves nothing.
 - **Questions** the model can't settle show numbered choices. Enter a number, type a value, or press Enter to skip.
-- **New records** of one model, such as reporters, come in one list. Choose which to add, then which of the rest get
-  another name; the others are skipped. A new record on its own is asked about as a question.
+- **New records** of one model, such as reporters, come in one list. Choose which to add, then which of the rest to
+  skip; you are asked which name each of the others should get, and Enter skips it. A new record on its own is asked
+  about as a question.
 - **Uploads** need `yes` for each sheet. New records are written to Amplify right away, before the upload question, so
   they need their own `yes`, one per list. Both questions name the backend from your configuration.
 - **The original workbook is never changed.** The new file holds cell values only, without formatting or formulas. It is
