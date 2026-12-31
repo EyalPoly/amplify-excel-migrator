@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from amplify_excel_migrator.cli.prepare import DEFAULT_LLM_MODEL, DEFAULT_LLM_URL, cmd_prepare
 from amplify_excel_migrator.client import AmplifyClient
 from amplify_excel_migrator.core import ConfigManager, SUPER_ADMINS
 from amplify_excel_migrator.schema import FieldParser, SchemaExporter
@@ -499,6 +500,28 @@ def main():
 
     migrate_parser = subparsers.add_parser("migrate", help="Run the migration")
     migrate_parser.set_defaults(func=cmd_migrate)
+
+    prepare_parser = subparsers.add_parser(
+        "prepare", help="Fix a workbook with a language model, approving each fix, then upload it"
+    )
+    prepare_parser.add_argument("workbook", nargs="?", help="Excel file to prepare (default: the configured one)")
+    prepare_parser.add_argument("--model", default=DEFAULT_LLM_MODEL, help="Model name (default: %(default)s)")
+    prepare_parser.add_argument(
+        "--base-url", default=DEFAULT_LLM_URL, help="OpenAI-compatible model server (default: %(default)s)"
+    )
+    prepare_parser.add_argument(
+        "--fk-resolver",
+        choices=["llm", "jebadiah"],
+        default="llm",
+        help="What matches names to records: --model, or a local Jebadiah model in Ollama (default: %(default)s)",
+    )
+    prepare_parser.add_argument(
+        "--output", "-o", default=None, help="Where to save the fixed workbook (default: {workbook}_prepared.xlsx)"
+    )
+    prepare_parser.add_argument(
+        "--dry-run", action="store_true", help="Review and save fixes without writing anything to Amplify"
+    )
+    prepare_parser.set_defaults(func=cmd_prepare)
 
     export_parser = subparsers.add_parser("export-schema", help="Export GraphQL schema to Excel reference workbook")
     export_parser.add_argument(
