@@ -5,6 +5,7 @@ from amplify_excel_migrator.agent.models import (
     ApprovalResult,
     ColumnRename,
     ColumnRenameProposal,
+    GroupSplitProposal,
     ValueMapping,
     ValueMappingProposal,
 )
@@ -107,3 +108,14 @@ def test_recording_handler_records_the_choices_it_was_offered():
 
     assert handler.seen_questions == ["Pick one", "Free text"]
     assert handler.seen_choices == [["Dror Gilat", "Arik"], None]
+
+
+def test_recording_handler_returns_group_answers_in_order_and_records_the_proposals():
+    proposal = GroupSplitProposal("Observation", 2, "individualGroups", {}, {}, 4, [], [], False, {}, {})
+    handler = RecordingApprovalHandler(
+        change_results=[], upload_selections=[], group_answers=[[{"count": 1}, {"count": 3}], None]
+    )
+
+    assert handler.split_groups(proposal) == [{"count": 1}, {"count": 3}]
+    assert handler.split_groups(proposal) is None
+    assert handler.seen_group_proposals == [proposal, proposal]

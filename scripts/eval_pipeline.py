@@ -30,6 +30,7 @@ from amplify_excel_migrator.agent.resolvers.fk_jebadiah import (
     JebadiahFkResolver,
     JebadiahUnavailable,
 )
+from amplify_excel_migrator.agent.resolvers.group_split import GroupSplitResolver
 from amplify_excel_migrator.agent.resolvers.header import HeaderResolver
 from amplify_excel_migrator.agent.resolvers.missing_required import MissingRequiredResolver
 from amplify_excel_migrator.agent.resolvers.value import ValueResolver
@@ -81,6 +82,10 @@ class DelayedReviewer:
     def answer(self, question: str, choices: Optional[List[str]] = None) -> str:
         self._sleep(self._delay)
         return self._inner.answer(question, choices)
+
+    def split_groups(self, proposal: Any) -> Any:
+        self._sleep(self._delay)
+        return self._inner.split_groups(proposal)
 
 
 def _non_negative_int(text: str) -> int:
@@ -178,6 +183,17 @@ def _group_key(item: Dict[str, Any]) -> Tuple[Any, Any, str]:
     return item["sheet"], item["column"], str(item.get("value"))
 
 
+def group_forms(events: List[Dict[str, Any]]) -> Dict[str, Any]:
+    forms = [e["payload"] for e in events if e["kind"] == "group_form"]
+    drafted = sum(1 for form in forms if form["drafted_by_model"])
+    return {
+        "drafted": drafted,
+        "undrafted": len(forms) - drafted,
+        "skipped": sum(1 for form in forms if form["outcome"] == "skipped"),
+        "forms": [{key: form[key] for key in ("row", "cells", "draft", "outcome")} for form in forms],
+    }
+
+
 def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
     kinds = [e["kind"] for e in events]
     return {
@@ -195,6 +211,7 @@ def score(events: List[Dict[str, Any]], report: Any) -> Dict[str, Any]:
             "upload_attempts": kinds.count("upload_result"),
             "records_created": kinds.count("record_created"),
         },
+        "group_forms": group_forms(events),
         "needs_create": report.needs_create,
         "needs_human": report.needs_human,
         "needs_value": report.needs_value,
@@ -377,6 +394,7 @@ def main() -> None:
         fk_resolver=build_fk_resolver(args, provider, max_tokens),
         missing_required_resolver=MissingRequiredResolver(provider, max_tokens=max_tokens),
         value_resolver=ValueResolver(provider, max_tokens=max_tokens),
+        group_split_resolver=GroupSplitResolver(provider, max_tokens=max_tokens),
         max_rounds=args.max_rounds,
         timing=recorder,
         work_ahead=effective_work_ahead(args.work_ahead, args.turn_delay),

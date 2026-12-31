@@ -1,16 +1,18 @@
 """Deterministic driver: reconcile headers, then resolve FK and missing-required failures via
 single-shot LLM resolvers, with a human approving every proposal. No agentic loop."""
 
+import json
 import re
 import sys
 from concurrent.futures import Future
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, Callable, ContextManager, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 import pandas as pd
 
+from amplify_excel_migrator.agent.group_form import GroupRow, build_proposal, check_answer
 from amplify_excel_migrator.agent.models import (
     AgentEvent,
     ApprovalResult,
@@ -28,6 +30,7 @@ from amplify_excel_migrator.graphql.executor import STATUS_FIELDS
 from amplify_excel_migrator.graphql.team_scope import EDITOR_GROUPS_FIELD, TEAM_FIELD
 from amplify_excel_migrator.migration.failure_grouping import summarize_failures
 from amplify_excel_migrator.schema import FieldParser
+from amplify_excel_migrator.schema.field_parser import INT_TYPES
 
 
 def fk_workbook_column(df: Any, group_column: str, bad_value: Any) -> Optional[str]:
@@ -238,6 +241,22 @@ class _ValueTarget:
     in_use: List[Tuple[str, str, int]]
 
 
+# A form with errors is shown again this many times before the row counts as skipped.
+_MAX_REOPENED = 3
+
+# (sheet name, row label in the workbook frame)
+_RowKey = Tuple[str, Any]
+
+
+@dataclass
+class _SplitRow:
+    """A row with cells that may describe several groups of the custom type `parent`."""
+
+    parent: str
+    failing: Dict[str, str]  # sub-field -> the workbook column it is read from
+    row: GroupRow
+
+
 @dataclass
 class PipelineReport:
     uploaded: int = 0
@@ -283,6 +302,25 @@ def _pick_question(sheet_name: str, group: Dict[str, Any]) -> str:
         f"Sheet '{sheet_name}': '{group['value']}' in '{group['column']}' ({group['count']} row(s)) "
         "matches no record. Pick the one it means, type a name, or leave blank to skip."
     )
+
+
+def _group_question(sheet_name: str, excel_row: int, column: str, value: Any) -> str:
+    # The row number also keeps two skipped rows with the same text apart in the report.
+    return f"Sheet '{sheet_name}', row {excel_row}: '{value}' in '{column}' may describe several groups. What are they?"
+
+
+def _row_values(df: Any, label: Any) -> Dict[str, Any]:
+    """A row's cells by workbook column, blanks left out, as plain Python values."""
+    values = {str(column): df.at[label, column] for column in df.columns}
+    return {
+        column: value.item() if hasattr(value, "item") else value
+        for column, value in values.items()
+        if not FieldParser.is_blank(value)
+    }
+
+
+def _excel_row(df: Any, label: Any) -> int:
+    return int(df.index.get_loc(label)) + 2
 
 
 def _fk_record(sheet_name: str, group: Dict[str, Any], question: Optional[str] = None) -> Dict[str, Any]:
@@ -331,11 +369,14 @@ class PreparationPipeline:
         timing: Optional[TimingRecorder] = None,
         work_ahead: int = DEFAULT_WORK_AHEAD,
         review_batch: int = DEFAULT_REVIEW_BATCH,
+        group_split_resolver: Any = None,
     ):
         if work_ahead < 0:
             raise ValueError("work_ahead must not be negative")
         if review_batch < 1:
             raise ValueError("review_batch must be at least 1")
+        if group_split_resolver is not None and value_resolver is None:
+            raise ValueError("group_split_resolver needs a value_resolver")
         self.review_batch = review_batch
         self._pending: List[_PendingMapping] = []
         self.provider = provider
@@ -360,7 +401,17 @@ class PreparationPipeline:
         self._fk_picks: Dict[Tuple[str, FrozenSet[Tuple[str, str]]], Optional[str]] = {}
         # Keyed by (model, normalized value), since a dry run matches names apart from case and spacing.
         self._created: Dict[Tuple[str, str], str] = {}
+        self.group_split_resolver = group_split_resolver
+        self._reset_group_splits()
         self._field_parser = FieldParser()
+
+    def _reset_group_splits(self) -> None:
+        self._split_rows: Dict[_RowKey, _SplitRow] = {}  # this round's rows still to be asked about
+        self._split_checked: Set[_RowKey] = set()
+        self._split_drafts: Dict[_RowKey, Tuple[_SplitRow, List[Dict[str, Any]]]] = {}  # forms to open this round
+        # (sheet, workbook column) -> labels of rows a form decides, so a value typed for other rows with the same
+        # text is not written into them.
+        self._claimed: Dict[Tuple[str, str], Set[Any]] = {}
 
     def _span(self, name: str) -> ContextManager[Any]:
         return self.timing.stage(name) if self.timing else nullcontext()
@@ -372,6 +423,7 @@ class PreparationPipeline:
         self._fk_picks = {}
         self._created = {}
         self._pending = []
+        self._reset_group_splits()
         self._work_ahead = WorkAhead(self.work_ahead, self.timing) if self.work_ahead > 0 else None
         try:
             return self._run()
@@ -605,6 +657,7 @@ class PreparationPipeline:
                 )
             )
             progressed = False
+            self._collect_split_rows(actionable, sheets)
             # Missing-required questions are asked on this thread, so foreign keys are not worked ahead until the
             # last one is answered: the two models would otherwise still take turns on the GPU.
             unasked_missing = {(s, g["column"]) for s, g in actionable if g["kind"] == "missing_required"}
@@ -636,8 +689,12 @@ class PreparationPipeline:
                         if not unasked_missing:
                             self._queue_ahead(held, sheets, attempted_fk, attempted_value)
                 progressed |= self._flush_mappings()
+                # Last, so that they show the values corrected in this round.
+                progressed |= self._open_group_forms(attempted_value)
             finally:
                 self._pending = []
+                self._split_rows = {}
+                self._split_drafts = {}
                 for future in self._queued.values():
                     future.cancel()
                 self._queued = {}
@@ -668,6 +725,16 @@ class PreparationPipeline:
                 target = self._value_target(sheet_name, group["column"], sheets[sheet_name])
                 if isinstance(target, str):
                     continue
+                rows = group["count"]
+                if self.group_split_resolver is not None and target.resolver_field["in_groups"]:
+                    if self._queue_splits(sheet_name, group, sheets[sheet_name], target.workbook_column):
+                        # The value question depends on the verdicts, so it waits until they are in.
+                        continue
+                    rows = self._unclaimed_count(
+                        sheet_name, group["column"], sheets[sheet_name], target.workbook_column, group
+                    )
+                    if rows == 0:
+                        continue
                 tail = (sheet_name, target.workbook_column, str(group["value"]))
                 key = ("value", *tail)
                 if tail in attempted_value or key in self._queued:
@@ -679,10 +746,22 @@ class PreparationPipeline:
                     sheet_name,
                     target.resolver_field,
                     group["value"],
-                    group["count"],
+                    rows,
                     target.in_use,
                 )
                 self._queued[key] = self._work_ahead.submit("value", job)
+
+    def _queue_splits(self, sheet_name: str, group: Dict[str, Any], df: Any, workbook_column: str) -> bool:
+        """Queue the split question of each row holding this value; whether any is still to be asked."""
+        assert self._work_ahead is not None
+        labels = self._rows_holding(df, group["column"].partition(".")[0], workbook_column, group["value"])
+        row_keys = [(sheet_name, label) for label in labels if (sheet_name, label) in self._split_rows]
+        for row_key in row_keys:
+            key = self._split_key(row_key)
+            if key not in self._queued:
+                job = partial(self.group_split_resolver.resolve, sheet_name, self._split_rows[row_key].row)
+                self._queued[key] = self._work_ahead.submit("group_split", job)
+        return bool(row_keys)
 
     def _answer(self, key: Tuple[str, str, str, str], ask: Callable[[], Any]) -> Any:
         future = self._queued.pop(key, None)
@@ -986,6 +1065,12 @@ class PreparationPipeline:
             target.workbook_column,
             target.resolver_field,
         )
+        if self.group_split_resolver is not None and resolver_field["in_groups"]:
+            self._decide_splits(sheet_name, column, df, workbook_column, group["value"])
+            unclaimed = self._unclaimed_count(sheet_name, column, df, workbook_column, group)
+            if unclaimed == 0:
+                return False
+            group = {**group, "count": unclaimed}
         key = (sheet_name, workbook_column, str(group["value"]))
         if key in attempted:
             # An applied fix removes the failure, so meeting the key again means it was rejected, left blank,
@@ -1067,8 +1152,194 @@ class PreparationPipeline:
         return True
 
     def _write_cells(self, sheet_name: str, column: str, cells: List[Any], value: Any) -> None:
+        claimed = self._claimed.get((sheet_name, column), set())
         for cell in cells:
-            self.workbook.apply_value_mapping(sheet_name, column, cell, value)
+            self.workbook.apply_value_mapping(sheet_name, column, cell, value, skip_rows=claimed)
+
+    def _collect_split_rows(self, actionable: List[Tuple[str, Dict[str, Any]]], sheets: Dict[str, Any]) -> None:
+        """Find the rows whose failing cell may describe several groups. Failures are grouped by value, so the rows
+        are looked up in the workbook."""
+        self._split_rows = {}
+        if self.group_split_resolver is None:
+            return
+        failing: Dict[_RowKey, Tuple[str, Dict[str, str]]] = {}
+        for sheet_name, group in actionable:
+            parent, _, sub_name = str(group["column"]).partition(".")
+            if group["kind"] != "parse" or not sub_name or not any(ch.isdigit() for ch in str(group["value"])):
+                continue
+            df = sheets[sheet_name]
+            target = self._value_target(sheet_name, group["column"], df)
+            if isinstance(target, str) or not target.resolver_field["in_groups"]:
+                continue
+            # A failing `count` is the total itself, and has its own question.
+            if sub_name == self._total_field(sheet_name, parent):
+                continue
+            for label in self._rows_holding(df, parent, target.workbook_column, group["value"]):
+                key = (sheet_name, label)
+                if key in self._split_checked:
+                    continue
+                first_parent, columns = failing.setdefault(key, (parent, {}))
+                if first_parent == parent:
+                    columns[sub_name] = target.workbook_column
+        for (sheet_name, label), (parent, columns) in failing.items():
+            row = self._group_row(sheet_name, label, parent, list(columns), sheets[sheet_name])
+            if row.total != 1:
+                self._split_rows[(sheet_name, label)] = _SplitRow(parent, columns, row)
+
+    def _rows_holding(self, df: Any, parent: str, workbook_column: str, value: Any) -> List[Any]:
+        """Labels of the rows with this cell, except those whose groups are written out and so don't read it."""
+        holding = df[workbook_column].isin(_matching_cells(df, workbook_column, value))
+        groups_column = workbook_column_for(df, parent)
+        if groups_column is not None:
+            holding &= df[groups_column].isna()
+        return list(df.index[holding])
+
+    def _sub_fields(self, sheet_name: str, parent: str) -> List[Dict[str, Any]]:
+        parent_field = field_for_failure_column(parent, self._fields_for(sheet_name))
+        if parent_field is None:
+            return []
+        return [f for f in self._fields_for(parent_field["type"]) if not f.get("is_custom_type")]
+
+    def _total_field(self, sheet_name: str, parent: str) -> Optional[str]:
+        """The whole-number sub-field the model also has at the top level: there it is the total of the groups."""
+        top_level = {f["name"] for f in self._fields_for(sheet_name)}
+        names = [f["name"] for f in self._sub_fields(sheet_name, parent) if f["type"] in INT_TYPES]
+        return next((name for name in names if name in top_level), None)
+
+    def _group_row(self, sheet_name: str, label: Any, parent: str, failing: List[str], df: Any) -> GroupRow:
+        sub_fields = self._sub_fields(sheet_name, parent)
+        by_header = {DataTransformer.to_camel_case(column): value for column, value in _row_values(df, label).items()}
+        # As in the transformer, one dotted column means the bare ones are not read.
+        dotted = any(DataTransformer.to_camel_case(str(column)).startswith(f"{parent}.") for column in df.columns)
+        prefix = f"{parent}." if dotted else ""
+        total_field = self._total_field(sheet_name, parent)
+        total = None
+        if total_field in by_header:
+            [top_level] = [f for f in self._fields_for(sheet_name) if f["name"] == total_field]
+            total = self._field_parser.parse_field_input(top_level, total_field, by_header[total_field])
+        return GroupRow(
+            fields=sub_fields,
+            cells={f["name"]: by_header[prefix + f["name"]] for f in sub_fields if prefix + f["name"] in by_header},
+            failing=failing,
+            total_field=total_field,
+            total=total,
+        )
+
+    def _split_key(self, row_key: _RowKey) -> Tuple[str, str, str, str]:
+        sheet_name, label = row_key
+        return ("group_split", sheet_name, str(label), "")
+
+    def _decide_splits(self, sheet_name: str, column: str, df: Any, workbook_column: str, value: Any) -> None:
+        """Ask, once per row, whether a cell describes several groups, and claim the rows where it does."""
+        parent = column.partition(".")[0]
+        for label in self._rows_holding(df, parent, workbook_column, value):
+            row_key = (sheet_name, label)
+            split_row = self._split_rows.pop(row_key, None)
+            if split_row is None:
+                continue
+            self._split_checked.add(row_key)
+            with self._span("group_split"):
+                split = self._answer(
+                    self._split_key(row_key), partial(self.group_split_resolver.resolve, sheet_name, split_row.row)
+                )
+            self.emit(
+                AgentEvent(
+                    kind="group_split_resolution",
+                    payload={
+                        "sheet": sheet_name,
+                        "row": _excel_row(df, label),
+                        "cells": self._failing_cells(df, label, split_row),
+                        "action": split.action if split else "no_output",
+                        "groups": split.groups if split else [],
+                    },
+                )
+            )
+            if split is not None and split.action == "groups":
+                self._split_drafts[row_key] = (split_row, split.groups)
+                for failing_column in split_row.failing.values():
+                    self._claimed.setdefault((sheet_name, failing_column), set()).add(label)
+
+    @staticmethod
+    def _failing_cells(df: Any, label: Any, split_row: _SplitRow) -> Dict[str, str]:
+        return {column: str(df.at[label, column]) for column in split_row.failing.values()}
+
+    def _unclaimed_count(
+        self, sheet_name: str, column: str, df: Any, workbook_column: str, group: Dict[str, Any]
+    ) -> int:
+        """How many of the value's rows no form decides."""
+        claimed = self._claimed.get((sheet_name, workbook_column))
+        rows = self._rows_holding(df, column.partition(".")[0], workbook_column, group["value"]) if claimed else []
+        if not claimed or claimed.isdisjoint(rows):
+            return int(group["count"])
+        return len(set(rows) - claimed)
+
+    def _open_group_forms(self, attempted_value: set) -> bool:
+        progressed = False
+        for (sheet_name, label), (split_row, draft) in self._split_drafts.items():
+            df = self.workbook.sheets()[sheet_name]
+            row = self._group_row(sheet_name, label, split_row.parent, list(split_row.failing), df)
+            if row.total == 1:
+                # One animal can't be several groups, so the next round asks for its value like any other.
+                for column in split_row.failing.values():
+                    self._claimed[(sheet_name, column)].discard(label)
+                    attempted_value.discard((sheet_name, column, str(df.at[label, column])))
+                continue
+            progressed |= self._open_group_form(sheet_name, label, replace(split_row, row=row), draft, df)
+        return progressed
+
+    def _open_group_form(
+        self, sheet_name: str, label: Any, split_row: _SplitRow, draft: List[Dict[str, Any]], df: Any
+    ) -> bool:
+        excel_row = _excel_row(df, label)
+        row = split_row.row
+        cells = self._failing_cells(df, label, split_row)
+        proposal = build_proposal(
+            sheet_name, excel_row, split_row.parent, cells, _row_values(df, label), row, draft, self._field_parser
+        )
+        drafted = [dict(group) for group in proposal.groups]
+        saved: Optional[List[Dict[str, Any]]] = None
+        shown = 0
+        while saved is None and shown <= _MAX_REOPENED:
+            shown += 1
+            with self._span("approval"):
+                answer = self.approval.split_groups(proposal)
+            if answer is None:
+                break
+            groups, errors = check_answer(row.fields, row.total_field, answer, self._field_parser)
+            if errors:
+                readable = isinstance(answer, list) and all(isinstance(group, dict) for group in answer)
+                proposal = replace(proposal, groups=answer if readable else proposal.groups, errors=errors)
+            else:
+                saved = groups
+        self.emit(
+            AgentEvent(
+                kind="group_form",
+                payload={
+                    "sheet": sheet_name,
+                    "row": excel_row,
+                    "field": split_row.parent,
+                    "cells": cells,
+                    "drafted_by_model": proposal.drafted_by_model,
+                    "draft": drafted,
+                    "outcome": "skipped" if saved is None else "saved",
+                    "saved": saved,
+                    "shown": shown,
+                },
+            )
+        )
+        if saved is None:
+            for sub_name, workbook_column in split_row.failing.items():
+                column, value = f"{split_row.parent}.{sub_name}", df.at[label, workbook_column]
+                self._record_needs_value(
+                    sheet_name,
+                    {"column": column, "value": value, "count": 1},
+                    "no answer given",
+                    _group_question(sheet_name, excel_row, column, value),
+                )
+            return False
+        groups_column = workbook_column_for(df, split_row.parent) or split_row.parent
+        self.workbook.set_cell(sheet_name, label, groups_column, json.dumps(saved, ensure_ascii=False))
+        return True
 
     def _resolve_missing_required(self, sheet_name: str, group: Dict[str, Any], sheets: Dict[str, Any]) -> bool:
         schema_field = field_for_failure_column(group["column"], self._fields_for(sheet_name))

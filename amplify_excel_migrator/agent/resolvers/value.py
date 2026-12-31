@@ -14,7 +14,7 @@ from amplify_excel_migrator.schema import FieldParser
 _ACTIONS = {"map", "ask_human"}
 _NUMBER_TYPES = {"Int", "Integer", "Float"}
 _NUMBER = re.compile(r"\d+(?:\.\d+)?")
-_SAYS_NOT_AVAILABLE = {"na", "n/a", "none", "unknown", "-"}
+SAYS_NOT_AVAILABLE = {"na", "n/a", "none", "unknown", "-"}
 
 _SYSTEM = (
     "A value in a spreadsheet cell cannot be imported as its field's type. Your default is 'map': set "
@@ -86,12 +86,12 @@ def _unclaimed_values(allowed: List[str], cell_text: str, in_use: List[Tuple[str
     return [v for v in allowed if v not in claimed and abbreviates(v)]
 
 
-def _numbers(text: str) -> set:
+def numbers(text: str) -> set:
     return {float(n) for n in _NUMBER.findall(text)}
 
 
-def _numbers_in_cell(text: str) -> set:
-    found = _numbers(text)
+def numbers_in_cell(text: str) -> set:
+    found = numbers(text)
     # "19.6.2015" is a date, whose parts are the integers between the dots
     if re.search(r"\d\.\d+\.\d", text):
         found |= {float(n) for n in re.findall(r"\d+", text)}
@@ -211,12 +211,12 @@ class ValueResolver:
             if any(part not in allowed for part in parts):
                 return f"to_value must be exactly one of: {', '.join(allowed)}. If none fits, answer 'ask_human'."
             # Mapping to NA blanks what the cell says, which only a person may decide.
-            if "NA" in parts and bad_text.strip().casefold() not in _SAYS_NOT_AVAILABLE:
+            if "NA" in parts and bad_text.strip().casefold() not in SAYS_NOT_AVAILABLE:
                 return "NA would discard what the cell says. Pick the value it means, or answer 'ask_human'."
             return None
 
         if not self._parser.value_fits(field, to_value, in_groups=in_groups):
             return f"'{to_value}' is not a valid {expected}. Give a valid value from the cell, or answer 'ask_human'."
-        if not _numbers(to_value) <= _numbers_in_cell(bad_text):
+        if not numbers(to_value) <= numbers_in_cell(bad_text):
             return "to_value contains a number that is not in the cell. Never invent numbers; answer 'ask_human'."
         return None

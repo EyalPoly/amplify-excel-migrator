@@ -17,7 +17,13 @@ from eval_agent_trajectory import (  # noqa: E402
 )
 from eval_pipeline import score  # noqa: E402
 
-from amplify_excel_migrator.agent.models import ValueMapping, ValueMappingProposal  # noqa: E402
+from amplify_excel_migrator.agent.models import (
+    GroupFormError,
+    GroupFormField,
+    GroupSplitProposal,
+    ValueMapping,
+    ValueMappingProposal,
+)  # noqa: E402
 from amplify_excel_migrator.agent.pipeline import PipelineReport, header_question  # noqa: E402
 
 
@@ -107,7 +113,13 @@ def test_pipeline_score_reports_needs_value_and_missing_required_counts():
     assert result["counts"]["human_answers"] == 1
 
 
-from amplify_excel_migrator.agent.models import ValueMapping, ValueMappingProposal  # noqa: E402
+from amplify_excel_migrator.agent.models import (
+    GroupFormError,
+    GroupFormField,
+    GroupSplitProposal,
+    ValueMapping,
+    ValueMappingProposal,
+)  # noqa: E402
 
 
 def test_enum_mapping_on_a_bare_sub_field_column_is_judged_against_its_enum():
@@ -241,3 +253,42 @@ def test_no_foreign_key_columns_when_the_schema_cannot_be_read():
             raise RuntimeError("down")
 
     assert build_fk_fields(Broken(), _Parser([]), "Observation") == set()
+
+
+def _group_proposal(total=5, drafted=True, errors=(), groups=({"width": 50.0}, {"width": 30.0})):
+    return GroupSplitProposal(
+        sheet_name="Observation",
+        row=7,
+        field_name="individualGroups",
+        cells={"width": "x"},
+        context={},
+        total=total,
+        fields=[GroupFormField("count", "Int", True, []), GroupFormField("width", "Float", False, [])],
+        groups=list(groups),
+        drafted_by_model=drafted,
+        single_group={},
+        unread={},
+        errors=list(errors),
+    )
+
+
+@pytest.mark.parametrize("total, counts", [(5, [3, 2]), (2, [1, 1]), (None, [1, 1])])
+def test_a_group_draft_is_saved_with_the_total_divided(total, counts):
+    reviewer = _reviewer()
+    saved = reviewer.split_groups(_group_proposal(total))
+    assert saved == [{"count": counts[0], "width": 50.0}, {"count": counts[1], "width": 30.0}]
+    assert reviewer.log == [{"kind": "group_form", "id": "Observation:7", "groups": saved, "decision": "saved"}]
+
+
+def test_counts_the_draft_already_has_are_kept():
+    saved = _reviewer().split_groups(_group_proposal(groups=({"count": 1, "width": 50.0}, {"count": 4, "width": 30.0})))
+    assert [group["count"] for group in saved] == [1, 4]
+
+
+@pytest.mark.parametrize(
+    "proposal", [_group_proposal(drafted=False), _group_proposal(errors=[GroupFormError(0, "width", "bad")])]
+)
+def test_a_group_form_without_a_draft_or_with_errors_is_skipped(proposal):
+    reviewer = _reviewer()
+    assert reviewer.split_groups(proposal) is None
+    assert reviewer.log[0]["decision"] == "skipped"

@@ -1,15 +1,17 @@
-from typing import Dict, Any, Collection, List, Optional
+from typing import Dict, Any, Collection, List, Optional, Tuple
 import logging
 import math
 import pandas as pd
 import re
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import date, datetime, time
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+INT_TYPES = frozenset({"Int", "Integer"})
+NUMBER_TYPES = INT_TYPES | {"Float"}
 CHECKED_AWS_TYPES = frozenset({"AWSTime", "AWSURL", "AWSEmail"})
 
 _AWS_TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})?$")
@@ -254,7 +256,7 @@ class FieldParser:
                 and field_values[name][0] is not None
             ):
                 try:
-                    totals[name] = self._parse_group_value(field, field_values[name][0])
+                    totals[name] = self.parse_group_value(field, field_values[name][0])
                 except ValueError as e:
                     raise CustomTypeParseError([SubFieldError(name, row[name], str(e))]) from e
         if not totals:
@@ -285,9 +287,9 @@ class FieldParser:
                 continue
             ranges[name] = "-".join(parts)
             if field["type"] in ("Int", "Integer", "Float"):
-                field_values[name] = [self._parse_group_value(field, ranges[name], average_ranges=True)]
+                field_values[name] = [self.parse_group_value(field, ranges[name], average_ranges=True)]
                 continue
-            distinct = {self._parse_group_value(field, part) for part in parts}
+            distinct = {self.parse_group_value(field, part) for part in parts}
             if len(distinct) > 1:
                 raise ValueError(
                     f"'{name}' differs between the {custom_type_name} groups ({ranges[name]}), "
@@ -300,13 +302,90 @@ class FieldParser:
             f"so they were merged into one with mean values ({', '.join(f'{n}: {r}' for n, r in ranges.items())})"
         )
 
-    def _parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
+    def parse_group_value(self, field: Dict[str, Any], value: Any, average_ranges: bool = False) -> Any:
         parsed_value = self.parse_field_input(field, field["name"], value, average_ranges=average_ranges)
         if parsed_value is None:
             raise ValueError(
                 f"'{field['name']}' could not be parsed as {self.expected_format(field)} (value: '{value}')"
             )
         return parsed_value
+
+    @staticmethod
+    def is_blank(value: Any) -> bool:
+        if isinstance(value, (list, dict)):
+            return False
+        return bool(pd.isna(value)) or (isinstance(value, str) and not value.strip())
+
+    @staticmethod
+    def dash_pieces(value: Any) -> List[str]:
+        return [piece.strip() for piece in value.split("-") if piece.strip()] if isinstance(value, str) else []
+
+    def read_group_value(self, field: Dict[str, Any], value: Any) -> Any:
+        """One group's value, a range as its midpoint. Raises ValueError also where parse_group_value would let
+        "nan" through, cut 2.5 animals down to 2, or read a date as the range Excel made it from."""
+        name = field["name"]
+        is_number = field["type"] in NUMBER_TYPES
+        if isinstance(value, (list, dict)) or (is_number and isinstance(value, (bool, date))):
+            raise ValueError(f"'{name}' must be a single {self.expected_format(field)} value (value: '{value}')")
+        try:
+            parsed = self.parse_group_value(field, self.clean_input(value), average_ranges=True)
+            if isinstance(parsed, float) and not math.isfinite(parsed):
+                raise ValueError(f"'{name}' must be a number (value: '{value}')")
+            if field["type"] in INT_TYPES and len(self.dash_pieces(value)) < 2 and float(value) != parsed:
+                raise ValueError(f"'{name}' must be a whole number (value: '{value}')")
+        except OverflowError as e:
+            raise ValueError(f"'{name}' must be a number (value: '{value}')") from e
+        return parsed
+
+    def read_group(
+        self, group: Any, custom_type_fields: list, fill_unknown: bool = False
+    ) -> Tuple[Dict[str, Any], List[Tuple[Optional[str], str]]]:
+        """The parsed values of one group written out field by field, and every problem as (field, message);
+        a problem of the whole group has no field."""
+        if not isinstance(group, dict):
+            return {}, [(None, "must be an object with a value per field")]
+        given = {name: value for name, value in group.items() if not self.is_blank(value)}
+        if not given:
+            return {}, [(None, "has no values")]
+
+        known = {field["name"] for field in custom_type_fields}
+        problems: List[Tuple[Optional[str], str]] = [
+            (name, f"unknown field '{name}'") for name in given if name not in known
+        ]
+        values: Dict[str, Any] = {}
+        for field in custom_type_fields:
+            name = field["name"]
+            if name in given:
+                try:
+                    values[name] = self.read_group_value(field, given[name])
+                except ValueError as e:
+                    problems.append((name, str(e)))
+            elif field["is_required"]:
+                if fill_unknown:
+                    values[name] = self._default_for_field(field)
+                else:
+                    problems.append((name, f"required field '{name}' is missing"))
+        return values, problems
+
+    def build_custom_type_from_groups(
+        self,
+        groups: List[Dict[str, Any]],
+        custom_type_fields: list,
+        custom_type_name: str,
+        fill_unknown: bool = False,
+    ) -> list:
+        """The custom-type objects of a cell that writes its groups out, rather than splitting columns on dashes.
+
+        Raises a plain ValueError: a CustomTypeParseError would blame the sub-field's own column."""
+        objects = []
+        errors = []
+        for position, group in enumerate(groups, start=1):
+            values, problems = self.read_group(group, custom_type_fields, fill_unknown)
+            objects.append(values)
+            errors += [f"{custom_type_name} group {position}: {message}" for _, message in problems]
+        if errors:
+            raise ValueError(" | ".join(errors))
+        return objects
 
     @staticmethod
     def _default_for_field(field: dict) -> Any:
@@ -362,7 +441,7 @@ class FieldParser:
                         continue
 
                 try:
-                    obj[custom_field_name] = self._parse_group_value(custom_field, value)
+                    obj[custom_field_name] = self.parse_group_value(custom_field, value)
                 except ValueError as e:
                     sub_field_errors.setdefault(
                         custom_field_name, SubFieldError(custom_field_name, row[custom_field_name], str(e))
@@ -466,7 +545,7 @@ class FieldParser:
             return self._convert_single_value(
                 field, field_name, input_value, use_dash_notation=True, average_ranges=average_ranges
             )
-        except (ValueError, TypeError) as e:
+        except (ValueError, TypeError, OverflowError) as e:
             logger.warning(
                 f"Failed to parse field '{field_name}' with value '{input_value}' (type: {type(input_value).__name__}) "
                 f"for field type '{field['type']}': {e}",

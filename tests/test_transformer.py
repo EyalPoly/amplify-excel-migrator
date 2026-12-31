@@ -1,6 +1,7 @@
 """Tests for DataTransformer class"""
 
 from collections import Counter
+from io import BytesIO
 
 import pytest
 from unittest.mock import MagicMock
@@ -1740,3 +1741,97 @@ def test_links_count_only_rows_that_became_records():
 
     assert (len(records), len(failed)) == (2, 1)
     assert fk_links == Counter({("photographer", "meron segev", "Meron Segev"): 2})
+
+
+class TestGroupsCell:
+    CELL = '[{"count": 3, "width": 50, "sex": "BOTH"}, {"count": 1, "width": 30}]'
+    GROUPS = [{"count": 3, "width": 50.0, "sex": "BOTH"}, {"count": 1, "width": 30.0}]
+    SUB_FIELDS = [
+        _sub("count", "Int", is_required=True),
+        _sub("width", "Float"),
+        _sub("sex", "Sex", is_enum=True, is_scalar=False, inline_enum_values=["MALE", "FEMALE", "BOTH"]),
+    ]
+
+    def _model(self, **groups):
+        return {"fields": [_sub("count", "Int"), {**IG, "custom_type_fields": self.SUB_FIELDS, **groups}]}
+
+    def _record(self, row, fill_unknown=False, **groups):
+        transformer = DataTransformer(FieldParser(), fill_unknown=fill_unknown)
+        return transformer.transform_row_to_record(row, self._model(**groups), {})
+
+    def _error(self, row, **groups):
+        with pytest.raises(RowParseError) as exc:
+            self._record(row, **groups)
+        [error] = exc.value.field_errors
+        assert (error.column, error.value, error.kind) == ("individualGroups", None, "other")
+        return error.message
+
+    def test_groups_come_from_the_cell_and_the_other_columns_are_ignored(self):
+        record = self._record({"count": 6, "width": "3 ברוחב 50 ו-1 ברוחב 30", "individualGroups": self.CELL})
+        assert record["count"] == 6
+        assert record["individualGroups"] == self.GROUPS
+
+    def test_a_range_inside_a_group_is_its_midpoint(self):
+        record = self._record({"count": 3, "individualGroups": '[{"count": 3, "width": "80-90"}]'})
+        assert record["individualGroups"] == [{"count": 3, "width": 85.0}]
+
+    def test_the_cell_wins_over_dotted_columns(self):
+        row = {"count": 4, "individualGroups.width": "99", "individualGroups": self.CELL}
+        assert self._record(row)["individualGroups"] == self.GROUPS
+
+    @pytest.mark.parametrize("blank", [None, float("nan")])
+    def test_a_blank_cell_leaves_the_row_as_it_is(self, blank):
+        record = self._record({"count": 2, "width": "40-60", "individualGroups": blank})
+        assert record["individualGroups"] == [{"count": 1, "width": 40.0}, {"count": 1, "width": 60.0}]
+
+    @pytest.mark.parametrize(
+        "text",
+        ["one cell", "[]", "[1, 2]", '[{"count": 3}, 4]', '{"count": 3}', '[{"count": 3}', "[{'count': 3}]"],
+    )
+    def test_other_text_keeps_todays_error(self, text):
+        assert "can't be imported as one cell" in self._error({"count": 3, "individualGroups": text})
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ('[{"count": 1, "wdth": 3}]', "unknown field 'wdth'"),
+            ('[{"count": 1, "width": "x"}]', "'width'"),
+            ('[{"count": 1, "width": "nan"}]', "'width'"),
+            ('[{"count": 1, "width": 1e999}]', "'width'"),
+            ('[{"count": 1, "width": true}]', "'width'"),
+            ('[{"width": 3}]', "required field 'count' is missing"),
+            ('[{"count": 2.5}]', "whole number"),
+            ('[{"count": 1e999}]', "'count'"),
+            ('[{"count": 1}, {}]', "group 2: has no values"),
+            ('[{"count": 1}, {"count": null, "width": " "}]', "group 2: has no values"),
+            ('[{"count": 1, "width": [1, 2]}]', "'width'"),
+            ('[{"count": 1, "width": {"a": 1}}]', "'width'"),
+        ],
+    )
+    def test_a_bad_group_fails_the_row(self, text, expected):
+        assert expected in self._error({"count": 3, "individualGroups": text})
+
+    def test_every_bad_group_is_named(self):
+        message = self._error({"individualGroups": '[{"count": "x"}, {"count": 1, "width": "y"}]'})
+        assert "group 1" in message and "group 2" in message
+
+    def test_null_values_are_blank(self):
+        record = self._record({"individualGroups": '[{"count": 1, "width": null, "sex": ""}]'})
+        assert record["individualGroups"] == [{"count": 1}]
+
+    def test_fill_unknown_fills_a_missing_required_value(self):
+        record = self._record({"individualGroups": '[{"width": 3}]'}, fill_unknown=True)
+        assert record["individualGroups"] == [{"count": 0, "width": 3.0}]
+
+    def test_a_custom_type_that_is_not_a_list_does_not_take_the_cell(self):
+        assert "can't be imported as one cell" in self._error({"individualGroups": self.CELL}, is_list=False)
+
+    def test_groups_survive_an_excel_round_trip(self):
+        buffer = BytesIO()
+        frame = pd.DataFrame({"count": [4, 1], "width": ["3*50, 30", 70], "individualGroups": [self.CELL, None]})
+        frame.to_excel(buffer, index=False)
+        rows = pd.read_excel(buffer).to_dict("records")
+        assert [self._record(row)["individualGroups"] for row in rows] == [
+            self.GROUPS,
+            [{"count": 1, "width": 70.0}],
+        ]

@@ -1,7 +1,7 @@
 """Structured proposal/approval/event types for the agent engine."""
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -69,6 +69,37 @@ class ApprovalResult:
 
     def is_approved(self, change_id: str) -> bool:
         return change_id in self.approved_ids
+
+
+@dataclass
+class GroupFormField:
+    name: str
+    type: str
+    required: bool
+    allowed_values: List[str]
+
+
+@dataclass
+class GroupFormError:
+    group: Optional[int]  # 0-based; None: about the whole form
+    field: Optional[str]  # None: about the whole group
+    message: str
+
+
+@dataclass
+class GroupSplitProposal:
+    sheet_name: str
+    row: int  # as Excel numbers it
+    field_name: str  # the custom-type field, "individualGroups"
+    cells: Dict[str, str]  # failing workbook column -> original text
+    context: Dict[str, Any]  # the whole row, blanks left out
+    total: Optional[int]
+    fields: List[GroupFormField]
+    groups: List[Dict[str, Any]]  # the draft, or the person's own values after an invalid save
+    drafted_by_model: bool
+    single_group: Dict[str, Any]  # the row as one group, for when the cell is not several groups after all
+    unread: Dict[str, str]  # sub-field -> shared value that could not be read
+    errors: List[GroupFormError] = field(default_factory=list)
 
 
 @dataclass
